@@ -58,11 +58,18 @@ Each cycle is one feature with its tests.
 
 - [x] **0.** Signatures, retry schedule, PostgreSQL queue (ingest, claim, complete, fail, reap)
 - [ ] **1.** HTTP ingest endpoint and a delivery worker (timeouts, which status codes retry)
-- [ ] **2.** Per-key ordering (FIFO per destination and ordering key), with its throughput cost
-- [ ] **3.** Dead-letter replay and an admin API
-- [ ] **4.** Fault-injection suite: kill workers mid-delivery, partition the receiver, assert no
-      loss and no duplicate *acknowledged* deliveries
-- [ ] **5.** Benchmarks: throughput and p99 latency versus worker count, with method and hardware
+- [ ] **2.** Fault-injection harness: one workload (each job makes one HTTP call to a receiver
+      that counts what it gets) and five faults: kill the worker mid-delivery, restart
+      PostgreSQL, drop the connection right after a commit, partition the worker from the
+      receiver, and let a lease expire while the worker is paused. Run against hookgate and
+      report acknowledged work lost, duplicate deliveries, stuck items and recovery time
+- [ ] **3.** The same harness against other PostgreSQL-backed queues and durable-execution
+      engines (DBOS, Absurd, Procrastinate, Hatchet in PostgreSQL-only mode), plus throughput
+      and p99 latency versus worker count, with versions, hardware, seeds and raw data. Bugs
+      found are reported upstream
+- [ ] **4.** Per-key ordering (FIFO per destination and ordering key), with its throughput
+      cost, checked under the same faults
+- [ ] **5.** Dead-letter replay and an admin API
 - [ ] **6.** Demo: one command that runs a sender, hookgate and a flaky receiver
 
 ## License

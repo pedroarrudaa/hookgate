@@ -47,7 +47,7 @@ Keep events and deliveries in PostgreSQL and use it as the queue.
   possible without the receiver's help, so every request carries a stable `webhook-id` the
   receiver can deduplicate on.
 - **Throughput ceiling.** One PostgreSQL primary limits throughput to what it can commit. For
-  the target users (thousands, not millions, of events per minute) this is enough; cycle 5
+  the target users (thousands, not millions, of events per minute) this is enough; cycle 3
   measures the real ceiling instead of assuming it.
 - **Table growth.** Finished rows stay in `deliveries`. The partial index `deliveries_due`
   covers only pending rows, so the claim query stays fast as history grows. Retention and

@@ -11,7 +11,7 @@ can run against the code.
 | 3 | Backoff and jitter, with the arithmetic | Probability, series | to write |
 | 4 | Message authentication with HMAC | Security, cryptography | to write |
 | 5 | Delivery semantics: at-most, at-least, exactly once | Distributed systems | to write |
-| 6 | Little's law and the throughput ceiling (with cycle 5) | Queueing theory | later |
+| 6 | Little's law and the throughput ceiling (with cycle 3) | Queueing theory | later |
 
 ---
 
