@@ -45,7 +45,7 @@ ignore = ["S101"]  # assert is how pytest works
 [tool.mypy]
 strict = true
 python_version = "3.12"
-packages = ["hookgate"]
+packages = ["hookgate", "harness"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

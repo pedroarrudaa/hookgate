@@ -1,0 +1,68 @@
+"""The fault-injection harness: its parts on their own."""
+
+import json
+import threading
+import time
+
+import httpx
+
+from harness import signing
+from harness.metrics import measure
+from harness.receiver import CountingReceiver, Reception
+from harness.workload import Ack
+from hookgate import signing as hookgate_signing
+
+
+def test_harness_signatures_verify_with_hookgate() -> None:
+    secret = signing.new_secret()
+    body = b'{"id": "e1"}'
+    now = int(time.time())
+    headers = signing.headers(secret, "e1", now, body)
+    key = hookgate_signing.decode_secret(secret)
+    assert hookgate_signing.verify([key], headers, body, now=now) == "e1"
+
+
+def test_measure_counts_missing_duplicates_and_recovery() -> None:
+    acks = [Ack("a", 202, 0.0), Ack("b", 202, 0.0), Ack("c", 202, 0.0), Ack("d", 503, 0.0)]
+    receptions = [
+        Reception("a", 1.0),
+        Reception("b", 2.0),
+        Reception("a", 5.0),  # sent again after the fault
+        Reception("a", 6.0),
+        Reception("d", 7.0),  # not acknowledged, delivered anyway: fine, not lost
+    ]
+    m = measure(acks, receptions, fault_at=1.5)
+    assert (m.sent, m.acknowledged, m.delivered) == (4, 3, 2)
+    assert m.missing == ("c",)
+    assert (m.duplicates, m.max_copies) == (2, 3)
+    assert m.recovery_seconds is None  # not every acknowledged event arrived
+
+
+def test_measure_recovery_is_fault_to_first_arrival_of_the_last_event() -> None:
+    acks = [Ack("a", 202, 0.0), Ack("b", 200, 0.0)]
+    receptions = [Reception("a", 1.0), Reception("b", 4.0), Reception("b", 9.0)]
+    m = measure(acks, receptions, fault_at=2.0)
+    assert m.missing == ()
+    assert m.recovery_seconds == 2.0  # b first arrived at 4.0; its copy at 9.0 is a duplicate
+
+
+def _post(url: str, event: str) -> int:
+    return httpx.post(url, content=json.dumps({"id": event}), timeout=5).status_code
+
+
+def test_receiver_records_before_answering_and_holds_from_the_nth_request() -> None:
+    receiver = CountingReceiver(hold_at=2).start()
+    try:
+        assert _post(receiver.url, "a") == 200
+        statuses: list[int] = []
+        held = threading.Thread(target=lambda: statuses.append(_post(receiver.url, "b")))
+        held.start()
+        assert receiver.triggered.wait(5)
+        time.sleep(0.2)
+        assert statuses == []  # still held, but already counted
+        assert [r.event for r in receiver.snapshot()] == ["a", "b"]
+        receiver.release()
+        held.join(5)
+        assert statuses == [200]
+    finally:
+        receiver.close()
