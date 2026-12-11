@@ -10,9 +10,8 @@ It verifies each inbound webhook, stores it exactly once, and delivers it to eve
 destination with signed requests, retries with jittered backoff, and a dead-letter state you
 can replay from. The only infrastructure it needs is PostgreSQL.
 
-> **Status: cycle 0.** The signature module, the retry schedule and the PostgreSQL delivery
-> queue are done and tested. The HTTP ingest endpoint and the delivery worker are next; see the
-> [roadmap](#roadmap).
+> **Status: cycle 1.** Ingest, the delivery worker and the `hookgate` command work end to end
+> against PostgreSQL. The fault-injection harness is next; see the [roadmap](#roadmap).
 
 ## How it works
 
@@ -30,6 +29,7 @@ flowchart LR
 
 | Guarantee | Mechanism |
 |---|---|
+| The sender is never told "stored" before the event is stored | Ingest answers 2xx only after the commit; a storage error answers 503, so the sender retries |
 | The sender's retry does not create a second event | `UNIQUE (source_id, external_id)` with `ON CONFLICT DO NOTHING` |
 | An acknowledged event is never lost | Event and deliveries written in the same transaction (transactional outbox) |
 | Delivered at least once, even if a worker dies | Time-limited leases; an expired lease makes the row claimable again |
@@ -39,6 +39,63 @@ flowchart LR
 | Only real senders get in | Standard Webhooks HMAC-SHA256, constant-time compare, ±5 min window, key rotation |
 
 The reasoning behind each choice is in [docs/adr](docs/adr).
+
+## Run it
+
+You need Python 3.12 and a PostgreSQL database.
+
+```bash
+python3.12 -m venv .venv && .venv/bin/pip install -e .
+export HOOKGATE_DATABASE_URL=postgresql://user:password@host:5432/hookgate
+
+.venv/bin/hookgate migrate
+.venv/bin/hookgate add-source billing        # prints the secret to give the sender
+.venv/bin/hookgate add-destination billing https://example.com/hooks
+                                             # prints the signing secret for the receiver
+.venv/bin/hookgate serve --port 8080         # senders POST to /webhooks/billing
+.venv/bin/hookgate worker                    # in another terminal; run as many as you like
+```
+
+`hookgate <command> --help` lists each command's options. The worker stops on SIGTERM or
+Ctrl-C after finishing the requests it has in flight.
+
+### What the sender gets back
+
+| Code | Meaning |
+|---|---|
+| 202 | Stored: `{"event_id": 42, "duplicate": false}` |
+| 200 | Already stored under this `webhook-id`: `"duplicate": true` |
+| 401 | Signature, timestamp or `webhook-id` not valid |
+| 404 | No such source |
+| 411, 413 | No `Content-Length`, or a body over 1 MiB (`serve --max-body-bytes`) |
+| 503 | Storage unavailable; retry |
+
+### What the receiver gets
+
+A `POST` with the original body and content type, signed in the
+[Standard Webhooks](https://www.standardwebhooks.com) format with the destination's signing
+secret. `webhook-id` is `evt_<event id>`, the same on every attempt: deduplicate on it, since
+delivery is at least once.
+
+| The receiver answers | hookgate |
+|---|---|
+| 2xx | marks the delivery delivered |
+| 410 Gone | gives up at once (dead-letter) |
+| anything else, a timeout or a network error | retries with backoff, up to the destination's `max_attempts` (default 12), then dead-letters |
+
+Redirects are not followed: a 3xx counts as a failed attempt. Every attempt is signed again
+with the current time, so a retry hours later still passes the receiver's timestamp check. The
+worker refuses a lease shorter than the connect and read timeouts plus 5 seconds
+([ADR-0002](docs/adr/0002-synchronous-ingest-and-worker.md)).
+
+### Limits
+
+- `Retry-After` from the receiver is not honoured yet; the backoff schedule decides.
+- A receiver that sends its response headers a few bytes at a time can keep an attempt open past
+  its lease. The fencing token keeps the record correct, but the event may be delivered twice.
+- Source and destination secrets are stored in plain text in the database.
+- hookgate does not terminate TLS; put it behind a reverse proxy.
+- No per-key ordering (cycle 4) and no dead-letter replay (cycle 5) yet.
 
 ## Run the tests
 
@@ -50,6 +107,8 @@ HOOKGATE_TEST_DATABASE_URL=postgresql://hookgate:hookgate@127.0.0.1:54329/hookga
 
 The database tests run against a real PostgreSQL, including the concurrency cases (eight
 workers racing for the same 300 deliveries; eight senders racing with the same webhook id).
+The worker tests deliver to a real HTTP receiver on localhost that answers with scripted
+status codes and delays.
 Without `HOOKGATE_TEST_DATABASE_URL` they are skipped and only the pure-logic tests run.
 
 ## Roadmap
@@ -57,7 +116,7 @@ Without `HOOKGATE_TEST_DATABASE_URL` they are skipped and only the pure-logic te
 Each cycle is one feature with its tests.
 
 - [x] **0.** Signatures, retry schedule, PostgreSQL queue (ingest, claim, complete, fail, reap)
-- [ ] **1.** HTTP ingest endpoint and a delivery worker (timeouts, which status codes retry)
+- [x] **1.** HTTP ingest endpoint and a delivery worker (timeouts, which status codes retry)
 - [ ] **2.** Fault-injection harness: one workload (each job makes one HTTP call to a receiver
       that counts what it gets) and five faults: kill the worker mid-delivery, restart
       PostgreSQL, drop the connection right after a commit, partition the worker from the
