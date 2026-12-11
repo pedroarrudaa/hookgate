@@ -72,6 +72,11 @@ Each cycle is one feature with its tests.
 - [ ] **5.** Dead-letter replay and an admin API
 - [ ] **6.** Demo: one command that runs a sender, hookgate and a flaky receiver
 
+## Use it in your company
+
+I set this up for companies as an independent consultant. Contact details are on my
+[GitHub profile](https://github.com/pedroarrudaa).
+
 ## License
 
 MIT
