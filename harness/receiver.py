@@ -1,7 +1,9 @@
 """The receiver at the end of the line: it counts every request that reaches it.
 
 Each request is a side effect the system under test caused, so every request is recorded
-before it is answered. A request the system never sees answered still happened.
+before it is answered. A request the system never sees answered still happened. A request cut
+off before its whole body arrived (the sender was killed while writing it) could not have had
+an effect at a real receiver, which would reject it; it is counted apart, as cut off.
 
 The receiver can also *hold* requests: from the ``hold_at``-th request on, it records each one
 and then waits before answering, until the harness calls ``release``. That keeps requests in
@@ -27,6 +29,7 @@ class Reception:
 class CountingReceiver:
     def __init__(self, *, hold_at: int | None = None, hold_timeout: float = 120.0) -> None:
         self.receptions: list[Reception] = []
+        self.cut_off = 0
         self.triggered = threading.Event()
         self._release = threading.Event()
         if hold_at is None:
@@ -38,7 +41,12 @@ class CountingReceiver:
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
-                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length)
+                if len(body) < length:
+                    receiver._record_cut_off()
+                    self.close_connection = True
+                    return
                 receiver._record(body)
                 try:
                     self.send_response(200)
@@ -75,6 +83,10 @@ class CountingReceiver:
     def snapshot(self) -> list[Reception]:
         with self._lock:
             return list(self.receptions)
+
+    def _record_cut_off(self) -> None:
+        with self._lock:
+            self.cut_off += 1
 
     def _record(self, body: bytes) -> None:
         try:

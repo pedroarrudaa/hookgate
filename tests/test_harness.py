@@ -1,6 +1,7 @@
 """The fault-injection harness: its parts on their own, then whole runs against real processes."""
 
 import json
+import socket
 import threading
 import time
 from pathlib import Path
@@ -67,6 +68,21 @@ def test_receiver_records_before_answering_and_holds_from_the_nth_request() -> N
         receiver.release()
         held.join(5)
         assert statuses == [200]
+    finally:
+        receiver.close()
+
+
+def test_receiver_does_not_count_a_request_cut_off_mid_body() -> None:
+    receiver = CountingReceiver().start()
+    try:
+        port = int(receiver.url.split(":")[2].split("/")[0])
+        with socket.create_connection(("127.0.0.1", port)) as s:
+            s.sendall(b"POST /hook HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n" + b'{"id": ')
+        deadline = time.monotonic() + 5
+        while receiver.cut_off == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert receiver.cut_off == 1
+        assert receiver.snapshot() == []
     finally:
         receiver.close()
 

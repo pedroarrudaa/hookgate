@@ -48,6 +48,7 @@ class RunResult:
     # be recomputed and every duplicate traced: (event, status or None, at) per answer from
     # ingest, (event, at) per request that reached the receiver.
     fault_at_seconds: float | None = None
+    requests_cut_off: int = 0  # cut off mid-body by the fault; not counted as received
     acks: tuple[tuple[str, int | None, float], ...] = ()
     receptions: tuple[tuple[str, float], ...] = ()
 
@@ -97,6 +98,7 @@ def run(system: System, *, fault: str, seed: int, events: int, log_dir: Path) ->
             missing_by_system_state=dict(diagnosis),
             evidence=system.evidence(),
             fault_at_seconds=None if fault_at is None else _ms(fault_at - started),
+            requests_cut_off=receiver.cut_off,
             acks=tuple((a.event, a.status, _ms(a.at - started)) for a in acks),
             receptions=tuple((r.event, _ms(r.at - started)) for r in receptions),
         )
