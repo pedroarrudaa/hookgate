@@ -4,18 +4,23 @@ import json
 import socket
 import threading
 import time
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, ClassVar
 
 import httpx
+import psycopg
 import pytest
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from harness import report, scenarios, signing
 from harness.metrics import measure
-from harness.receiver import CountingReceiver, Reception
+from harness.proxies import PostgresProxy, TcpProxy
+from harness.receiver import CountingReceiver, Reception, url_for
 from harness.systems.hookgate import HookgateSystem
 from harness.workload import Ack, send_events
+from hookgate import db
 from hookgate import signing as hookgate_signing
 
 
@@ -148,6 +153,52 @@ def test_sender_retries_with_the_same_webhook_id_until_acknowledged() -> None:
     assert ack.acknowledged
     assert ack.attempts == 3
     assert _Flaky.seen == ["e1", "e1", "e1"]
+
+
+def test_tcp_proxy_partition_drops_everything_and_heal_lets_new_connections_through() -> None:
+    receiver = CountingReceiver().start()
+    proxy = TcpProxy(receiver.address)
+    try:
+        url = url_for(proxy.address)
+        assert httpx.post(url, content=b'{"id": "a"}', timeout=2).status_code == 200
+        proxy.partition()
+        with pytest.raises(httpx.TimeoutException):
+            httpx.post(url, content=b'{"id": "b"}', timeout=0.5)
+        proxy.heal()
+        assert httpx.post(url, content=b'{"id": "c"}', timeout=2).status_code == 200
+        assert [r.event for r in receiver.snapshot()] == ["a", "c"]
+    finally:
+        proxy.close()
+        receiver.close()
+
+
+@pytest.fixture
+def proxied(database_url: str, conn: db.Conn) -> Iterator[tuple[PostgresProxy, str]]:
+    params = conninfo_to_dict(database_url)
+    proxy = PostgresProxy((str(params["host"]), int(params["port"] or 5432)))
+    host, port = proxy.address
+    yield proxy, make_conninfo(database_url, host=host, port=str(port))
+    proxy.close()
+
+
+def test_postgres_proxy_cuts_a_connection_right_after_its_commit(
+    proxied: tuple[PostgresProxy, str], conn: db.Conn
+) -> None:
+    proxy, url = proxied
+    conn.execute("CREATE TABLE probe (n int)")
+    with psycopg.connect(url, autocommit=True) as through:
+        through.execute("SELECT 1")
+        proxy.arm()
+        with pytest.raises(psycopg.OperationalError), through.transaction():
+            through.execute("INSERT INTO probe VALUES (1)")
+    # The client was never told, but the transaction is durable.
+    row = conn.execute("SELECT count(*) AS n FROM probe").fetchone()
+    assert row is not None and row["n"] == 1
+    assert proxy.commits_cut == 1
+    # Each armed connection is cut once; connections opened later are left alone.
+    with psycopg.connect(url, autocommit=True) as later, later.transaction():
+        later.execute("INSERT INTO probe VALUES (2)")
+    assert proxy.commits_cut == 1
 
 
 # Whole runs: real hookgate processes, a real PostgreSQL, real signals. The timeouts are short

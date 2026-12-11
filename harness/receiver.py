@@ -20,6 +20,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 
+def url_for(address: tuple[str, int]) -> str:
+    return f"http://{address[0]}:{address[1]}/hook"
+
+
 @dataclass(frozen=True)
 class Reception:
     event: str  # the workload's id, read from the body
@@ -65,8 +69,12 @@ class CountingReceiver:
         )
 
     @property
+    def address(self) -> tuple[str, int]:
+        return ("127.0.0.1", int(self._server.server_address[1]))
+
+    @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self._server.server_address[1]}/hook"
+        return url_for(self.address)
 
     def start(self) -> CountingReceiver:
         self._thread.start()
