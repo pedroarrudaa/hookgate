@@ -119,8 +119,14 @@ def test_kill_worker_loses_nothing_and_resends_what_was_in_flight(
     assert m.duplicates >= 1
     assert m.max_copies == 2
     assert len(result.receptions) == 30 + m.duplicates  # the raw timeline has every request
-    assert result.settled_seconds is not None
-    assert result.settled_seconds >= 5.6
+    # Every second copy comes from the replacement, which starts after the fault. (Not "a lease
+    # after the fault": the lease started at the claim, a little before the fault.)
+    assert result.fault_at_seconds is not None
+    seen: set[str] = set()
+    for event, at in result.receptions:
+        if event in seen:
+            assert at >= result.fault_at_seconds
+        seen.add(event)
 
 
 def test_pause_worker_results_from_the_paused_worker_are_fenced_out(
