@@ -4,7 +4,9 @@ import json
 import socket
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any, ClassVar
 
 import httpx
 import pytest
@@ -13,7 +15,7 @@ from harness import report, scenarios, signing
 from harness.metrics import measure
 from harness.receiver import CountingReceiver, Reception
 from harness.systems.hookgate import HookgateSystem
-from harness.workload import Ack
+from harness.workload import Ack, send_events
 from hookgate import signing as hookgate_signing
 
 
@@ -113,6 +115,39 @@ def test_unknown_fault_is_refused(tmp_path: Path) -> None:
         scenarios.run(
             HookgateSystem("postgresql://unused"), fault="x", seed=1, events=1, log_dir=tmp_path
         )
+
+
+class _Flaky(BaseHTTPRequestHandler):
+    """An ingest that fails a given number of times, then acknowledges."""
+
+    failures: ClassVar[int] = 0
+    seen: ClassVar[list[str]] = []
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["Content-Length"]))
+        type(self).seen.append(self.headers["webhook-id"])
+        status = 503 if len(type(self).seen) <= type(self).failures else 202
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+def test_sender_retries_with_the_same_webhook_id_until_acknowledged() -> None:
+    _Flaky.failures, _Flaky.seen = 2, []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Flaky)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/"
+        [ack] = send_events(url, signing.new_secret(), ["e1"])
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert ack.acknowledged
+    assert ack.attempts == 3
+    assert _Flaky.seen == ["e1", "e1", "e1"]
 
 
 # Whole runs: real hookgate processes, a real PostgreSQL, real signals. The timeouts are short

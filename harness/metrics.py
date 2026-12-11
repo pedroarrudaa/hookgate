@@ -14,6 +14,7 @@ from harness.workload import Ack
 class Measures:
     sent: int
     acknowledged: int
+    sender_retries: int  # requests to ingest beyond the first per event
     delivered: int  # acknowledged events that reached the receiver at least once
     missing: tuple[str, ...]  # acknowledged events that never reached it before the deadline
     duplicates: int  # requests beyond the first per event: side effects that happened twice
@@ -38,6 +39,7 @@ def measure(
     return Measures(
         sent=len(acks),
         acknowledged=len(acknowledged),
+        sender_retries=sum(a.attempts - 1 for a in acks),
         delivered=len(acknowledged) - len(missing),
         missing=missing,
         duplicates=sum(copies.values()) - len(copies),
