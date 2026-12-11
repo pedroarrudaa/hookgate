@@ -40,6 +40,15 @@ Notable changes to this project. The format follows
   `worker`. Secrets are generated when not given and checked before they are stored.
 - ADR-0002 (synchronous ingest and worker, on waitress and httpx). New runtime dependencies:
   httpx and waitress.
+- Fault-injection harness, `python -m harness` (cycle 2, first part):
+  - sends signed webhooks to ingest and keeps which ones were acknowledged;
+  - a counting receiver records every request before answering, and can hold requests so the
+    fault lands while work is in flight;
+  - faults on real processes: `kill-worker` (SIGKILL mid-delivery, then a replacement) and
+    `pause-worker` (SIGSTOP past the lease, a second worker, then SIGCONT);
+  - measures acknowledged events lost, duplicate requests, recovery time and time until the
+    last request; writes the raw timeline of every run, the machine and the versions;
+  - ADR-0003 (the harness measures from outside, with real faults).
 
 ### Changed
 
