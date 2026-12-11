@@ -1,6 +1,7 @@
 """The fault-injection harness: its parts on their own, then whole runs against real processes."""
 
 import json
+import os
 import socket
 import threading
 import time
@@ -15,6 +16,7 @@ import pytest
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from harness import report, scenarios, signing
+from harness.__main__ import main as harness_main
 from harness.metrics import measure
 from harness.proxies import PostgresProxy, TcpProxy
 from harness.receiver import CountingReceiver, Reception, url_for
@@ -109,7 +111,7 @@ def test_summary_states_where_the_numbers_came_from(tmp_path: Path) -> None:
     env = report.environment({"hookgate": "abc123"}, ["python", "-m", "harness"])
     text = report.write(tmp_path, env, [result])
     assert "python -m harness" in text
-    assert "| kill-worker | 1 | 1 | 0 | 1 / 1 | 0.5 / 0.5 | 2.5 / 2.5 | 0 |" in text
+    assert "| kill-worker | 1 | 1 | 0 | 0 | 1 / 1 | 0.5 / 0.5 | 2.5 / 2.5 | - | 0 |" in text
     raw = json.loads((tmp_path / "results.json").read_text())
     assert raw["runs"][0]["measures"]["duplicates"] == 1
     assert raw["environment"]["machine"]["logical_cpus"]
@@ -201,6 +203,12 @@ def test_postgres_proxy_cuts_a_connection_right_after_its_commit(
     assert proxy.commits_cut == 1
 
 
+def test_restart_postgres_without_a_container_is_a_usage_error() -> None:
+    with pytest.raises(SystemExit) as exc:
+        harness_main(["--database-url", "postgresql://unused", "--fault", "restart-postgres"])
+    assert exc.value.code == 2
+
+
 # Whole runs: real hookgate processes, a real PostgreSQL, real signals. The timeouts are short
 # so a run takes seconds; the lease is the smallest the worker accepts for them.
 def _system(database_url: str) -> HookgateSystem:
@@ -240,3 +248,49 @@ def test_pause_worker_results_from_the_paused_worker_are_fenced_out(
     assert result.measures.missing == ()
     assert result.measures.duplicates >= 1
     assert result.evidence["results_fenced_out"] >= 1
+
+
+def test_drop_after_commit_loses_nothing(database_url: str, tmp_path: Path) -> None:
+    result = scenarios.run(
+        _system(database_url), fault="drop-after-commit", seed=5, events=30, log_dir=tmp_path
+    )
+    assert result.measures.acknowledged == 30
+    assert result.measures.missing == ()
+    # At least the worker's connection: it commits the results it was waiting for.
+    assert result.commits_cut is not None and result.commits_cut >= 1
+
+
+def test_partition_resends_what_the_receiver_got_but_never_answered(
+    database_url: str, tmp_path: Path
+) -> None:
+    result = scenarios.run(
+        _system(database_url),
+        fault="partition",
+        seed=6,
+        events=30,
+        log_dir=tmp_path,
+        partition_seconds=2.0,
+    )
+    assert result.measures.missing == ()
+    assert result.measures.duplicates >= 1
+    assert result.fault_seconds is not None and result.fault_seconds >= 2.0
+
+
+# Stops and starts the PostgreSQL server: only with a container named for it.
+POSTGRES_CONTAINER = os.environ.get("HOOKGATE_TEST_POSTGRES_CONTAINER", "")
+
+
+@pytest.mark.skipif(not POSTGRES_CONTAINER, reason="set HOOKGATE_TEST_POSTGRES_CONTAINER")
+def test_restart_postgres_loses_nothing(database_url: str, tmp_path: Path) -> None:
+    result = scenarios.run(
+        _system(database_url),
+        fault="restart-postgres",
+        seed=7,
+        events=30,
+        log_dir=tmp_path,
+        postgres_container=POSTGRES_CONTAINER,
+        postgres_down_seconds=2.0,
+    )
+    assert result.measures.acknowledged == 30
+    assert result.measures.missing == ()
+    assert result.fault_seconds is not None and result.fault_seconds >= 2.0

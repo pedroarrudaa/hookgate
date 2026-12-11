@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import IO
 
 import psycopg
-from psycopg.conninfo import make_conninfo
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from harness import signing
 from harness.systems import Process
@@ -52,6 +52,14 @@ class HookgateSystem:
     ) -> None:
         self._admin_url = admin_url
         self.lease_seconds = lease_seconds
+        self.settings = {
+            "lease_seconds": lease_seconds,
+            "connect_timeout": connect_timeout,
+            "read_timeout": read_timeout,
+            "concurrency": concurrency,
+            "poll_interval": 0.1,
+            "max_attempts": 12,
+        }
         self._worker_args = [
             "worker",
             f"--concurrency={concurrency}",
@@ -63,6 +71,7 @@ class HookgateSystem:
         self._bin = str(hookgate_bin or Path(sys.executable).with_name("hookgate"))
         self._db_name = f"harness_{uuid.uuid4().hex[:12]}"
         self._db_url = make_conninfo(admin_url, dbname=self._db_name)
+        self._process_db_url = self._db_url
         self._secret = signing.new_secret()
         self._port = free_port()
         self._processes: list[Process] = []
@@ -79,8 +88,18 @@ class HookgateSystem:
     def source_secret(self) -> str:
         return self._secret
 
-    def setup(self, receiver_url: str, log_dir: Path) -> None:
+    @property
+    def database_server(self) -> tuple[str, int]:
+        params = conninfo_to_dict(self._admin_url)
+        return (str(params.get("host") or "localhost"), int(params.get("port") or 5432))
+
+    def setup(
+        self, receiver_url: str, log_dir: Path, *, database: tuple[str, int] | None = None
+    ) -> None:
         self._log_dir = log_dir
+        if database is not None:
+            host, port = database
+            self._process_db_url = make_conninfo(self._db_url, host=host, port=str(port))
         with psycopg.connect(self._admin_url, autocommit=True) as admin:
             admin.execute(f'CREATE DATABASE "{self._db_name}"')
         self._created = True
@@ -115,6 +134,16 @@ class HookgateSystem:
             ).fetchall()
         found = {r[0]: r[1] or "no delivery row" for r in rows}
         return {e: found.get(e, "not stored") for e in events}
+
+    def idle(self) -> bool:
+        try:
+            with psycopg.connect(self._db_url, connect_timeout=2) as conn:
+                row = conn.execute(
+                    "SELECT NOT EXISTS (SELECT 1 FROM deliveries WHERE state = 'pending')"
+                ).fetchone()
+        except psycopg.Error:
+            return False
+        return bool(row and row[0])
 
     def evidence(self) -> dict[str, int]:
         with psycopg.connect(self._db_url) as conn:
@@ -159,7 +188,7 @@ class HookgateSystem:
         log = (self._log_dir / f"{name}.log").open("wb")
         self._logs.append(log)
         proc = subprocess.Popen(  # noqa: S603
-            [self._bin, "--database-url", self._db_url, *args], stdout=log, stderr=log
+            [self._bin, "--database-url", self._process_db_url, *args], stdout=log, stderr=log
         )
         self._processes.append(proc)
         return proc

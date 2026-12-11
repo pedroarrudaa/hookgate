@@ -71,12 +71,15 @@ def redact(argv: Sequence[str]) -> list[str]:
     return [re.sub(r"(://[^:/@\s]+):[^@\s]+@", r"\1:***@", a) for a in argv]
 
 
-def environment(versions: dict[str, str], argv: Sequence[str]) -> dict[str, Any]:
+def environment(
+    versions: dict[str, str], argv: Sequence[str], settings: dict[str, Any] | None = None
+) -> dict[str, Any]:
     return {
         "date": datetime.now(UTC).isoformat(timespec="seconds"),
         "command": " ".join(redact(argv)),
         "machine": machine(),
         "versions": versions,
+        "settings": settings or {},
     }
 
 
@@ -97,20 +100,32 @@ def summary(env: dict[str, Any], results: Sequence[RunResult]) -> str:
         f"Machine: {m['cpu']}, {m['logical_cpus']} logical CPUs, {m['memory_gib']} GiB,"
         f" {m['os']}, {python}. Versions: {versions}.",
         "",
+        *(
+            [f"Settings: {', '.join(f'{k} {v}' for k, v in env['settings'].items())}.", ""]
+            if env.get("settings")
+            else []
+        ),
         "Measured from outside the system: the sender's acknowledgements and the requests the"
         " receiver counted.",
         "",
-        "- *Missing*: acknowledged events that never reached the receiver.",
+        "- *Sender retries*: requests to ingest beyond the first per event; the sender tries"
+        " again on 5xx, 429 or no answer, with the same webhook id.",
+        "- *Missing*: acknowledged events that never reached the receiver, with the state the"
+        " system reports for them.",
         "- *Duplicates*: requests beyond the first for the same event.",
         "- *Recovery*: from the fault until every acknowledged event had arrived at least once.",
         "- *Settled*: from the fault until the last request of any kind, duplicates included.",
+        "- *Fault lasted*: for faults with a duration: the pause, the partition, or PostgreSQL"
+        " from the start of its shutdown until it accepted connections again.",
         "- *Results fenced out*: results the system refused because the worker reporting them"
         " had lost its lease (the system's own count).",
         "",
-        "| Fault | Runs | Acknowledged | Missing | Duplicates (total / max in a run)"
-        " | Recovery s (median / max) | Settled s (median / max) | Results fenced out |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Fault | Runs | Acknowledged | Sender retries | Missing"
+        " | Duplicates (total / max in a run) | Recovery s (median / max)"
+        " | Settled s (median / max) | Fault lasted s (median / max) | Results fenced out |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
+    notes = []
     for fault in dict.fromkeys(r.fault for r in results):
         runs = [r for r in results if r.fault == fault]
         missing = sum(len(r.measures.missing) for r in runs)
@@ -126,12 +141,22 @@ def summary(env: dict[str, Any], results: Sequence[RunResult]) -> str:
             r.measures.recovery_seconds for r in runs if r.measures.recovery_seconds is not None
         ]
         settled = [r.settled_seconds for r in runs if r.settled_seconds is not None]
+        lasted = [r.fault_seconds for r in runs if r.fault_seconds is not None]
         fenced = sum(r.evidence.get("results_fenced_out", 0) for r in runs)
         lines.append(
             f"| {fault} | {len(runs)} | {sum(r.measures.acknowledged for r in runs)}"
+            f" | {sum(r.measures.sender_retries for r in runs)}"
             f" | {missing_text} | {sum(dups)} / {max(dups)} | {_spread(recovery)}"
-            f" | {_spread(settled)} | {fenced} |"
+            f" | {_spread(settled)} | {_spread(lasted)} | {fenced} |"
         )
+        cut = [r.commits_cut for r in runs if r.commits_cut is not None]
+        if cut:
+            notes.append(
+                f"{fault}: {sum(cut)} connections were cut right after a COMMIT"
+                f" ({min(cut)} to {max(cut)} a run)."
+            )
+    if notes:
+        lines += ["", *notes]
     return "\n".join(lines) + "\n"
 
 

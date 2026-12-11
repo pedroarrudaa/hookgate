@@ -29,16 +29,49 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runs", type=int, default=5, help="runs per fault, one seed each")
     parser.add_argument("--events", type=int, default=200, help="webhooks per run")
     parser.add_argument("--seed", type=int, default=1, help="seed of the first run")
+    parser.add_argument(
+        "--postgres-container",
+        default=os.environ.get("HOOKGATE_HARNESS_POSTGRES_CONTAINER"),
+        help="Docker container of the PostgreSQL server, for restart-postgres; it is stopped"
+        " and started, so use a server kept for testing"
+        " (default: $HOOKGATE_HARNESS_POSTGRES_CONTAINER)",
+    )
+    parser.add_argument(
+        "--postgres-down-seconds",
+        type=float,
+        default=scenarios.POSTGRES_DOWN_SECONDS,
+        help="how long restart-postgres keeps the server down before starting it again",
+    )
+    parser.add_argument(
+        "--partition-seconds",
+        type=float,
+        default=scenarios.PARTITION_SECONDS,
+        help="how long the partition fault lasts",
+    )
     parser.add_argument("--out", type=Path, help="default: results/<UTC date and time>")
     args = parser.parse_args(argv)
     if not args.database_url:
         parser.error("no database: pass --database-url or set HOOKGATE_HARNESS_DATABASE_URL")
+    faults = args.fault or list(scenarios.FAULTS)
+    if "restart-postgres" in faults and not args.postgres_container:
+        parser.error(
+            "restart-postgres needs --postgres-container (or leave it out with --fault ...)"
+        )
 
     out = args.out or Path("results") / datetime.now(UTC).strftime("%Y-%m-%dT%H%M%SZ")
     command = ["python", "-m", "harness", *(sys.argv[1:] if argv is None else argv)]
-    env = report.environment(HookgateSystem(args.database_url).versions(), command)
+    probe = HookgateSystem(args.database_url)
+    settings = {
+        **probe.settings,
+        "events": args.events,
+        "pause_seconds": probe.lease_seconds + scenarios.PAUSE_PAST_LEASE_SECONDS,
+        "partition_seconds": args.partition_seconds,
+        "postgres_down_seconds": args.postgres_down_seconds,
+        "postgres_container": args.postgres_container or "-",
+    }
+    env = report.environment(probe.versions(), command, settings)
     results = []
-    for fault in args.fault or list(scenarios.FAULTS):
+    for fault in faults:
         for seed in range(args.seed, args.seed + args.runs):
             print(f"{fault}, seed {seed} ...", file=sys.stderr, flush=True)
             result = scenarios.run(
@@ -47,11 +80,15 @@ def main(argv: list[str] | None = None) -> int:
                 seed=seed,
                 events=args.events,
                 log_dir=out / "logs" / f"{fault}-seed{seed}",
+                partition_seconds=args.partition_seconds,
+                postgres_container=args.postgres_container,
+                postgres_down_seconds=args.postgres_down_seconds,
             )
             m = result.measures
             print(
-                f"  acknowledged {m.acknowledged}, missing {len(m.missing)},"
-                f" duplicates {m.duplicates}, recovery {m.recovery_seconds}",
+                f"  acknowledged {m.acknowledged}, sender retries {m.sender_retries},"
+                f" missing {len(m.missing)}, duplicates {m.duplicates},"
+                f" recovery {m.recovery_seconds}",
                 file=sys.stderr,
                 flush=True,
             )

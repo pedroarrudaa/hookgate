@@ -13,6 +13,7 @@ Process = subprocess.Popen[bytes]
 class System(Protocol):
     name: str
     lease_seconds: float  # how long a crashed worker's work stays claimed
+    settings: dict[str, float]  # the system's configuration under test, for the report
 
     @property
     def ingest_url(self) -> str: ...
@@ -20,7 +21,17 @@ class System(Protocol):
     @property
     def source_secret(self) -> str: ...
 
-    def setup(self, receiver_url: str, log_dir: Path) -> None: ...
+    @property
+    def database_server(self) -> tuple[str, int]:
+        """Host and port of the PostgreSQL server the system uses."""
+        ...
+
+    def setup(
+        self, receiver_url: str, log_dir: Path, *, database: tuple[str, int] | None = None
+    ) -> None:
+        """Create a fresh database and start ingest. With ``database``, the system's processes
+        reach PostgreSQL through that address (a proxy) instead of ``database_server``."""
+        ...
 
     def start_worker(self) -> Process: ...
 
@@ -29,6 +40,11 @@ class System(Protocol):
     def diagnose(self, events: Sequence[str]) -> dict[str, str]:
         """The system's own view of events the receiver never got. Diagnostic only: the
         measures never depend on it."""
+        ...
+
+    def idle(self) -> bool:
+        """True when the system has no work left: nothing waiting for an attempt or a retry.
+        Used only to decide when to stop watching; False when the system cannot be asked."""
         ...
 
     def evidence(self) -> dict[str, int]:

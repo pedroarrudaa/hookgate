@@ -1,6 +1,6 @@
 """One run: send the workload, inject one fault at a known moment, observe, measure.
 
-Faults (part 1 of cycle 2; the network and database faults come next):
+Faults:
 
 * ``none``: the baseline. Nothing is injected; it shows what the harness counts when nothing
   goes wrong.
@@ -9,15 +9,27 @@ Faults (part 1 of cycle 2; the network and database faults come next):
 * ``pause-worker``: SIGSTOP the only worker while the receiver holds its requests, start a
   second one, and SIGCONT the first after its leases have expired. This is what a long
   garbage-collection pause or a frozen VM looks like to the rest of the system.
+* ``restart-postgres``: stop the PostgreSQL server (a fast shutdown: open sessions are ended and
+  their transactions rolled back), let the receiver answer the requests it holds while the
+  database is down, keep it down for a while (longer than a lease by default), then start it
+  again. Needs the server's Docker container.
+* ``drop-after-commit``: every connection the system has open to PostgreSQL is cut right after
+  the server confirms its next COMMIT, before the confirmation reaches the system. The work is
+  stored; the system cannot know it.
+* ``partition``: the network between the workers and the receiver drops everything in both
+  directions for a while. Requests already received are answered into the void; the
+  connections that lived through it are reset when it heals.
 
 The fault fires when the receiver gets its ``n``-th request, with ``n`` drawn from the seed
-between 20 % and 60 % of the workload, so every run is mid-delivery and reproducible.
+between 20 % and 60 % of the workload, so every run is mid-delivery and reproducible. From then
+on the receiver holds requests until the fault is in place.
 """
 
 from __future__ import annotations
 
 import random
 import signal
+import subprocess
 import threading
 import time
 from collections import Counter
@@ -25,12 +37,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from harness.metrics import Measures, measure
-from harness.receiver import CountingReceiver
+from harness.proxies import PostgresProxy, TcpProxy
+from harness.receiver import CountingReceiver, url_for
 from harness.systems import Process, System
 from harness.workload import Ack, send_events
 
-FAULTS = ("none", "kill-worker", "pause-worker")
+FAULTS = (
+    "none",
+    "kill-worker",
+    "pause-worker",
+    "restart-postgres",
+    "drop-after-commit",
+    "partition",
+)
 PAUSE_PAST_LEASE_SECONDS = 2.0
+PARTITION_SECONDS = 10.0
+POSTGRES_DOWN_SECONDS = 10.0
+QUIET_SECONDS = 2.0  # the receiver must be this quiet, and the system idle, to end a run
+OBSERVE_LIMIT_SECONDS = 180.0  # after the fault; whatever has not arrived by then is stuck
 
 
 @dataclass(frozen=True)
@@ -44,28 +68,54 @@ class RunResult:
     settled_seconds: float | None  # fault -> the last request of any kind, duplicates included
     missing_by_system_state: dict[str, int] = field(default_factory=dict)
     evidence: dict[str, int] = field(default_factory=dict)
+    fault_seconds: float | None = None  # how long the fault lasted, where it lasts
+    commits_cut: int | None = None  # drop-after-commit: connections cut after a COMMIT
     # The raw timeline, in seconds since the first webhook was sent, so every measure above can
-    # be recomputed and every duplicate traced: (event, status or None, at) per answer from
-    # ingest, (event, at) per request that reached the receiver.
+    # be recomputed and every duplicate traced: (event, last status or None, at) per event sent
+    # to ingest, (event, at) per request that reached the receiver.
     fault_at_seconds: float | None = None
     requests_cut_off: int = 0  # cut off mid-body by the fault; not counted as received
     acks: tuple[tuple[str, int | None, float], ...] = ()
     receptions: tuple[tuple[str, float], ...] = ()
 
 
-def run(system: System, *, fault: str, seed: int, events: int, log_dir: Path) -> RunResult:
+@dataclass
+class _Fault:
+    at: float | None = None
+    seconds: float | None = None
+
+
+def run(
+    system: System,
+    *,
+    fault: str,
+    seed: int,
+    events: int,
+    log_dir: Path,
+    partition_seconds: float = PARTITION_SECONDS,
+    postgres_container: str | None = None,
+    postgres_down_seconds: float = POSTGRES_DOWN_SECONDS,
+) -> RunResult:
     if fault not in FAULTS:
         raise ValueError(f"unknown fault {fault!r}; choose from {', '.join(FAULTS)}")
+    if fault == "restart-postgres" and not postgres_container:
+        raise ValueError("restart-postgres needs the PostgreSQL server's Docker container")
     rng = random.Random(seed)  # noqa: S311 - a reproducible schedule, not a secret
     hold_at = None if fault == "none" else rng.randint(max(1, events // 5), max(1, events * 3 // 5))
     ids = [f"s{seed}-e{i}" for i in range(events)]
     receiver = CountingReceiver(hold_at=hold_at).start()
+    network = TcpProxy(receiver.address) if fault == "partition" else None
+    database = PostgresProxy(system.database_server) if fault == "drop-after-commit" else None
     workers: list[Process] = []
     acks: list[Ack] = []
-    fault_at: float | None = None
+    injected = _Fault()
     log_dir.mkdir(parents=True, exist_ok=True)
     try:
-        system.setup(receiver.url, log_dir)
+        system.setup(
+            url_for(network.address) if network else receiver.url,
+            log_dir,
+            database=database.address if database else None,
+        )
         workers.append(system.start_worker())
         sender = threading.Thread(
             target=lambda: acks.extend(send_events(system.ingest_url, system.source_secret, ids))
@@ -75,12 +125,27 @@ def run(system: System, *, fault: str, seed: int, events: int, log_dir: Path) ->
         if hold_at is not None:
             if not receiver.triggered.wait(timeout=120):
                 raise RuntimeError(f"the receiver never got request {hold_at}")
-            fault_at = _inject(fault, system, workers, receiver)
+            if fault == "kill-worker":
+                injected = _kill_worker(system, workers, receiver)
+            elif fault == "pause-worker":
+                injected = _pause_worker(system, workers, receiver)
+            elif fault == "restart-postgres":
+                assert postgres_container is not None
+                injected = _restart_postgres(postgres_container, receiver, postgres_down_seconds)
+            elif fault == "drop-after-commit":
+                assert database is not None
+                database.arm()
+                injected = _Fault(at=time.monotonic())
+                receiver.release()
+            else:
+                assert network is not None
+                injected = _partition(network, receiver, partition_seconds)
         sender.join()
-        _observe(receiver, acks, since=fault_at or started, lease=system.lease_seconds)
+        _observe(system, receiver, since=injected.at or started)
         for w in workers:
             system.stop_worker(w)
 
+        fault_at = injected.at
         receptions = receiver.snapshot()
         measures = measure(acks, receptions, fault_at=fault_at)
         settled = None
@@ -97,6 +162,8 @@ def run(system: System, *, fault: str, seed: int, events: int, log_dir: Path) ->
             settled_seconds=settled,
             missing_by_system_state=dict(diagnosis),
             evidence=system.evidence(),
+            fault_seconds=injected.seconds,
+            commits_cut=database.commits_cut if database else None,
             fault_at_seconds=None if fault_at is None else _ms(fault_at - started),
             requests_cut_off=receiver.cut_off,
             acks=tuple((a.event, a.status, _ms(a.at - started)) for a in acks),
@@ -104,6 +171,9 @@ def run(system: System, *, fault: str, seed: int, events: int, log_dir: Path) ->
         )
     finally:
         receiver.close()
+        for proxy in (network, database):
+            if proxy is not None:
+                proxy.close()
         system.teardown()
 
 
@@ -111,37 +181,68 @@ def _ms(seconds: float) -> float:
     return round(seconds, 3)
 
 
-def _inject(
-    fault: str, system: System, workers: list[Process], receiver: CountingReceiver
-) -> float:
+def _kill_worker(system: System, workers: list[Process], receiver: CountingReceiver) -> _Fault:
     victim = workers[0]
-    if fault == "kill-worker":
-        victim.send_signal(signal.SIGKILL)
-        victim.wait()
-        at = time.monotonic()
-        workers.append(system.start_worker())
-        receiver.release()
-        return at
-    # pause-worker
+    victim.send_signal(signal.SIGKILL)
+    victim.wait()
+    at = time.monotonic()
+    workers.append(system.start_worker())
+    receiver.release()
+    return _Fault(at=at)
+
+
+def _pause_worker(system: System, workers: list[Process], receiver: CountingReceiver) -> _Fault:
+    victim = workers[0]
     victim.send_signal(signal.SIGSTOP)
     at = time.monotonic()
     workers.append(system.start_worker())
     receiver.release()
     time.sleep(system.lease_seconds + PAUSE_PAST_LEASE_SECONDS)
     victim.send_signal(signal.SIGCONT)
-    return at
+    return _Fault(at=at, seconds=_ms(time.monotonic() - at))
 
 
-def _observe(receiver: CountingReceiver, acks: list[Ack], *, since: float, lease: float) -> None:
-    """Wait until every acknowledged event has arrived and the receiver has been quiet for longer
-    than a lease (so re-deliveries of expired leases are counted), or until a hard deadline."""
-    acknowledged = {a.event for a in acks if a.acknowledged}
-    quiet_for = lease + 2.0
-    deadline = since + 3 * lease + 30.0
+def _docker(*args: str, check: bool = True) -> int:
+    done = subprocess.run(  # noqa: S603
+        ["docker", *args],  # noqa: S607
+        capture_output=True,
+        check=check,
+        timeout=120,
+    )
+    return done.returncode
+
+
+def _restart_postgres(container: str, receiver: CountingReceiver, down: float) -> _Fault:
+    """Down from the moment the stop begins until the server accepts connections again."""
+    at = time.monotonic()
+    _docker("stop", container)  # the postgres image stops with SIGINT: a fast shutdown
+    receiver.release()  # the worker gets its answers while it cannot record them
+    time.sleep(max(0.0, down - (time.monotonic() - at)))
+    _docker("start", container)
+    deadline = time.monotonic() + 60
+    while _docker("exec", container, "pg_isready", "-q", check=False) != 0:
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"PostgreSQL in {container} did not come back within 60s")
+        time.sleep(0.1)
+    return _Fault(at=at, seconds=_ms(time.monotonic() - at))
+
+
+def _partition(network: TcpProxy, receiver: CountingReceiver, seconds: float) -> _Fault:
+    network.partition()
+    at = time.monotonic()
+    receiver.release()  # the receiver answers what it holds, and the answers are lost
+    time.sleep(seconds)
+    network.heal()
+    return _Fault(at=at, seconds=_ms(time.monotonic() - at))
+
+
+def _observe(system: System, receiver: CountingReceiver, *, since: float) -> None:
+    """Wait until the system has no work left and the receiver has been quiet for a moment, so
+    late retries and re-deliveries are counted, or until a hard limit after the fault."""
+    deadline = since + OBSERVE_LIMIT_SECONDS
     while time.monotonic() < deadline:
         receptions = receiver.snapshot()
-        arrived = {r.event for r in receptions}
         last = receptions[-1].at if receptions else since
-        if acknowledged <= arrived and time.monotonic() - max(last, since) > quiet_for:
+        if time.monotonic() - max(last, since) > QUIET_SECONDS and system.idle():
             return
-        time.sleep(0.1)
+        time.sleep(0.2)
