@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from importlib import resources
 
 import psycopg
@@ -17,6 +18,42 @@ _MIGRATION_LOCK = 0x686F6F6B  # "hook"
 def connect(url: str) -> Conn:
     """Autocommit connection: every unit of work opens its own ``conn.transaction()``."""
     return psycopg.connect(url, autocommit=True, row_factory=dict_row)
+
+
+class ThreadConnections:
+    """One connection per thread, opened on first use and replaced once it breaks.
+
+    A psycopg connection runs one transaction at a time. Giving every server thread its own
+    keeps requests from waiting on each other without a pool and its locking.
+    """
+
+    def __init__(self, url: str) -> None:
+        self._url = url
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._opened: list[Conn] = []
+
+    def get(self) -> Conn:
+        conn: Conn | None = getattr(self._local, "conn", None)
+        if conn is None or conn.closed or conn.broken:
+            conn = connect(self._url)
+            self._local.conn = conn
+            with self._lock:
+                self._opened.append(conn)
+        return conn
+
+    def discard(self) -> None:
+        """Drop this thread's connection after an error; the next ``get`` opens a fresh one."""
+        conn: Conn | None = getattr(self._local, "conn", None)
+        self._local.conn = None
+        if conn is not None:
+            conn.close()
+
+    def close_all(self) -> None:
+        with self._lock:
+            for conn in self._opened:
+                conn.close()
+            self._opened.clear()
 
 
 def migrate(conn: Conn) -> list[str]:

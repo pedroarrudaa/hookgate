@@ -61,6 +61,12 @@ def create_source(conn: Conn, source_id: str, secrets: list[str]) -> None:
     conn.execute("INSERT INTO sources (id, secrets) VALUES (%s, %s)", (source_id, secrets))
 
 
+def source_secrets(conn: Conn, source_id: str) -> list[str] | None:
+    """The secrets that verify ``source_id``'s webhooks, or None if there is no such source."""
+    row = conn.execute("SELECT secrets FROM sources WHERE id = %s", (source_id,)).fetchone()
+    return None if row is None else list(row["secrets"])
+
+
 def add_destination(
     conn: Conn, source_id: str, url: str, signing_secret: str, *, max_attempts: int = 12
 ) -> int:
