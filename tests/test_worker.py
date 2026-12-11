@@ -6,12 +6,13 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import psycopg
 import pytest
 
 from hookgate import db, signing, store
 from hookgate.ingest import IngestApp
 from hookgate.worker import Worker, WorkerConfig, classify
-from tests.conftest import make_due
+from tests.conftest import force_lease_expiry, make_due
 from tests.test_ingest import OneConnection, call, signed
 
 pytestmark = pytest.mark.db
@@ -253,6 +254,48 @@ def test_stop_finishes_in_flight_work_and_returns(
     t.join(timeout=5)
     assert not t.is_alive()
     assert delivery(conn)["state"] == "delivered"
+
+
+def _wait_for(condition: Callable[[], bool], timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def test_a_result_held_through_a_database_outage_is_recorded_not_sent_again(
+    connect: Callable[[], db.Conn], conn: db.Conn, receiver: Receiver
+) -> None:
+    # Found by the harness (restart-postgres): after an outage longer than the lease, the
+    # worker claimed its own expired deliveries, and sent them again, before recording the
+    # results it already held.
+    setup(conn, receiver.url)
+    receiver.delay = 0.3
+    down = threading.Event()
+    opened: list[db.Conn] = []
+
+    def flaky_connect() -> db.Conn:
+        if down.is_set():
+            raise psycopg.OperationalError("the database is down")
+        opened.append(connect())
+        return opened[-1]
+
+    stop = threading.Event()
+    t = threading.Thread(target=Worker(flaky_connect, FAST).run, args=(stop,))
+    t.start()
+    _wait_for(lambda: len(receiver.requests) == 1)
+    down.set()
+    for c in opened:
+        c.close()  # the outage ends the worker's session while its request is in flight
+    time.sleep(0.5)  # the answer arrives; the worker holds it and cannot record it
+    force_lease_expiry(conn, delivery(conn)["id"])  # the outage outlasts the lease
+    down.clear()
+    _wait_for(lambda: delivery(conn)["state"] == "delivered")
+    stop.set()
+    t.join(timeout=5)
+    assert len(receiver.requests) == 1
+    rows = conn.execute("SELECT accepted FROM delivery_attempts").fetchall()
+    assert [r["accepted"] for r in rows] == [True]
 
 
 def test_lease_must_outlast_a_request() -> None:

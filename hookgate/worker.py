@@ -166,6 +166,11 @@ class Worker:
             try:
                 if conn is None or conn.closed or conn.broken:
                     conn = self._connect()
+                # Results before new claims: after an outage longer than the lease, the
+                # deliveries whose results this worker holds are due again, and claiming first
+                # would send them a second time.
+                for future in [f for f in in_flight if f.done()]:
+                    self._record(conn, in_flight.pop(future), future.result())
                 if not stop.is_set():
                     if time.monotonic() >= next_reap:
                         if reaped := store.reap_exhausted(conn):
@@ -188,9 +193,7 @@ class Worker:
                         return
                     stop.wait(cfg.poll_interval)
                     continue
-                done, _ = wait(in_flight, timeout=cfg.poll_interval, return_when=FIRST_COMPLETED)
-                for future in done:
-                    self._record(conn, in_flight.pop(future), future.result())
+                wait(in_flight, timeout=cfg.poll_interval, return_when=FIRST_COMPLETED)
             except psycopg.Error:
                 # A result that could not be recorded is sent again once its lease expires:
                 # at-least-once, never lost. The same holds for results still in flight when a
