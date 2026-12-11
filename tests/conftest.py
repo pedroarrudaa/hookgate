@@ -20,6 +20,12 @@ def _require_test_database() -> str:
 
 
 @pytest.fixture
+def database_url() -> str:
+    """The test database's URL, for tests that start processes or create databases of their own."""
+    return _require_test_database()
+
+
+@pytest.fixture
 def connect() -> Iterator[Callable[[], db.Conn]]:
     """Factory for extra connections (one per simulated worker); all closed at teardown."""
     url = _require_test_database()

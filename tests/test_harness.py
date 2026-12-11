@@ -1,14 +1,17 @@
-"""The fault-injection harness: its parts on their own."""
+"""The fault-injection harness: its parts on their own, then whole runs against real processes."""
 
 import json
 import threading
 import time
+from pathlib import Path
 
 import httpx
+import pytest
 
-from harness import signing
+from harness import report, scenarios, signing
 from harness.metrics import measure
 from harness.receiver import CountingReceiver, Reception
+from harness.systems.hookgate import HookgateSystem
 from harness.workload import Ack
 from hookgate import signing as hookgate_signing
 
@@ -66,3 +69,66 @@ def test_receiver_records_before_answering_and_holds_from_the_nth_request() -> N
         assert statuses == [200]
     finally:
         receiver.close()
+
+
+def test_summary_states_where_the_numbers_came_from(tmp_path: Path) -> None:
+    acks = [Ack("a", 202, 0.0)]
+    result = scenarios.RunResult(
+        system="hookgate",
+        fault="kill-worker",
+        seed=1,
+        events=1,
+        fault_at_reception=1,
+        measures=measure(acks, [Reception("a", 1.0), Reception("a", 3.0)], fault_at=0.5),
+        settled_seconds=2.5,
+        evidence={"results_fenced_out": 0},
+    )
+    env = report.environment({"hookgate": "abc123"}, ["python", "-m", "harness"])
+    text = report.write(tmp_path, env, [result])
+    assert "python -m harness" in text
+    assert "| kill-worker | 1 | 1 | 0 | 1 / 1 | 0.5 / 0.5 | 2.5 / 2.5 | 0 |" in text
+    raw = json.loads((tmp_path / "results.json").read_text())
+    assert raw["runs"][0]["measures"]["duplicates"] == 1
+    assert raw["environment"]["machine"]["logical_cpus"]
+
+
+def test_unknown_fault_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="unknown fault"):
+        scenarios.run(
+            HookgateSystem("postgresql://unused"), fault="x", seed=1, events=1, log_dir=tmp_path
+        )
+
+
+# Whole runs: real hookgate processes, a real PostgreSQL, real signals. The timeouts are short
+# so a run takes seconds; the lease is the smallest the worker accepts for them.
+def _system(database_url: str) -> HookgateSystem:
+    return HookgateSystem(database_url, connect_timeout=0.3, read_timeout=0.3, lease_seconds=5.6)
+
+
+def test_kill_worker_loses_nothing_and_resends_what_was_in_flight(
+    database_url: str, tmp_path: Path
+) -> None:
+    result = scenarios.run(
+        _system(database_url), fault="kill-worker", seed=3, events=30, log_dir=tmp_path
+    )
+    m = result.measures
+    assert m.acknowledged == 30
+    assert m.missing == ()
+    # The receiver had counted the requests the killed worker was waiting on; its replacement
+    # sends them again once their leases expire.
+    assert m.duplicates >= 1
+    assert m.max_copies == 2
+    assert len(result.receptions) == 30 + m.duplicates  # the raw timeline has every request
+    assert result.settled_seconds is not None
+    assert result.settled_seconds >= 5.6
+
+
+def test_pause_worker_results_from_the_paused_worker_are_fenced_out(
+    database_url: str, tmp_path: Path
+) -> None:
+    result = scenarios.run(
+        _system(database_url), fault="pause-worker", seed=4, events=30, log_dir=tmp_path
+    )
+    assert result.measures.missing == ()
+    assert result.measures.duplicates >= 1
+    assert result.evidence["results_fenced_out"] >= 1
