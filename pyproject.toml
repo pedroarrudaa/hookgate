@@ -13,13 +13,18 @@ authors = [{ name = "Pedro Arruda" }]
 dependencies = [
     "psycopg[binary]>=3.2,<4",
     "httpx>=0.28,<1",
+    "waitress>=3.0,<4",
 ]
+
+[project.scripts]
+hookgate = "hookgate.cli:main"
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3",
     "ruff>=0.8",
     "mypy>=1.13",
+    "types-waitress>=3.0",
 ]
 
 [tool.hatch.build.targets.wheel]
