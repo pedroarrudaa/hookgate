@@ -133,8 +133,9 @@ class IngestApp:
         try:
             return self._verify_and_store(source_id, headers, body, content_type)
         except psycopg.Error:
-            # Nothing was committed, so the sender must retry; its retry is safe because the
-            # webhook-id makes the store idempotent.
+            # Usually nothing was committed. If the connection broke right after the COMMIT,
+            # the event is stored and the 503 is too pessimistic, which is safe: the sender
+            # retries with the same webhook-id and gets 200 as a duplicate.
             log.exception("storage error while ingesting into source %s", source_id)
             self._connections.discard()
             return _Response(503, {"error": "storage unavailable"}, (("Retry-After", "5"),))
