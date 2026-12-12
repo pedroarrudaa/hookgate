@@ -16,12 +16,14 @@ from pathlib import Path
 
 from harness import envs, report, scenarios
 from harness.systems import System
+from harness.systems.dbos import DBOSSystem
 from harness.systems.hookgate import HookgateSystem
 from harness.systems.procrastinate import ProcrastinateSystem
 
 SYSTEMS: dict[str, Callable[[str], System]] = {
     "hookgate": HookgateSystem,
     "procrastinate": ProcrastinateSystem,
+    "dbos": DBOSSystem,
 }
 
 

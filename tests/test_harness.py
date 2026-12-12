@@ -20,6 +20,7 @@ from harness.__main__ import main as harness_main
 from harness.metrics import measure
 from harness.proxies import PostgresProxy, TcpProxy
 from harness.receiver import CountingReceiver, Reception, url_for
+from harness.systems.base import as_url
 from harness.systems.hookgate import HookgateSystem
 from harness.workload import Ack, send_events
 from hookgate import db
@@ -171,6 +172,11 @@ def test_recorded_command_hides_passwords_and_the_output_folder() -> None:
         "--runs",
     ]
     assert report.redact(["--out=/Users/someone/r"]) == ["--out=<out>"]
+
+
+def test_as_url_keeps_every_part_of_the_connection() -> None:
+    url = as_url("host=db port=6543 user=u password='p@ss word' dbname=d")
+    assert url == "postgresql://u:p%40ss%20word@db:6543/d"
 
 
 def test_unknown_fault_is_refused(tmp_path: Path) -> None:

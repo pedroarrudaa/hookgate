@@ -13,7 +13,7 @@ Process = subprocess.Popen[bytes]
 class System(Protocol):
     name: str
     lease_seconds: float  # how long a crashed worker's work stays claimed
-    settings: dict[str, float]  # the system's configuration under test, for the report
+    settings: dict[str, float | str]  # the system's configuration under test, for the report
 
     @property
     def ingest_url(self) -> str: ...

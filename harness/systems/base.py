@@ -17,6 +17,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import IO
+from urllib.parse import quote
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -45,6 +46,17 @@ def wait_for_port(port: int, proc: Process, timeout: float = 30.0) -> None:
     raise TimeoutError(f"nothing listening on port {port} after {timeout}s")
 
 
+def as_url(conninfo: str) -> str:
+    """The same connection as a ``postgresql://`` URL, for libraries built on SQLAlchemy."""
+    params = conninfo_to_dict(conninfo)
+    auth = quote(str(params.get("user") or ""), safe="")
+    if params.get("password"):
+        auth += ":" + quote(str(params["password"]), safe="")
+    host = params.get("host") or "localhost"
+    port = params.get("port") or 5432
+    return f"postgresql://{auth}@{host}:{port}/{quote(str(params['dbname']), safe='')}"
+
+
 def repo_version() -> str:
     """The commit of this repository, which holds the harness and each system's app code."""
     described = subprocess.run(
@@ -69,7 +81,7 @@ class ProcessSystem:
 
     name = "base"
     lease_seconds = 0.0
-    settings: dict[str, float]
+    settings: dict[str, float | str]
 
     def __init__(self, admin_url: str) -> None:
         self._admin_url = admin_url
