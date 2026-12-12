@@ -4,8 +4,8 @@ Faults:
 
 * ``none``: the baseline. Nothing is injected; it shows what the harness counts when nothing
   goes wrong.
-* ``kill-worker``: SIGKILL the only worker while the receiver holds requests it sent, then start
-  a replacement, as a supervisor would.
+* ``kill-worker``: SIGKILL the only worker while the receiver holds requests it sent; the
+  supervisor starts it again at once, under the same name.
 * ``pause-worker``: SIGSTOP the only worker while the receiver holds its requests, start a
   second one, and SIGCONT the first after its leases have expired. This is what a long
   garbage-collection pause or a frozen VM looks like to the rest of the system.
@@ -23,6 +23,9 @@ Faults:
 The fault fires when the receiver gets its ``n``-th request, with ``n`` drawn from the seed
 between 20 % and 60 % of the workload, so every run is mid-delivery and reproducible. From then
 on the receiver holds requests until the fault is in place.
+
+Workers run under a supervisor (``harness.supervisor``) that restarts any worker that exits on
+its own; those restarts are counted in the result.
 """
 
 from __future__ import annotations
@@ -39,7 +42,9 @@ from pathlib import Path
 from harness.metrics import Measures, measure
 from harness.proxies import PostgresProxy, TcpProxy
 from harness.receiver import CountingReceiver, url_for
-from harness.systems import Process, System
+from harness.supervisor import Supervisor
+from harness.systems import System
+from harness.systems.base import signal_group
 from harness.workload import Ack, send_events
 
 FAULTS = (
@@ -55,6 +60,7 @@ PARTITION_SECONDS = 10.0
 POSTGRES_DOWN_SECONDS = 10.0
 QUIET_SECONDS = 2.0  # the receiver must be this quiet, and the system idle, to end a run
 OBSERVE_LIMIT_SECONDS = 180.0  # after the fault; whatever has not arrived by then is stuck
+WORKER = "worker-1"
 
 
 @dataclass(frozen=True)
@@ -75,6 +81,7 @@ class RunResult:
     # to ingest, (event, at) per request that reached the receiver.
     fault_at_seconds: float | None = None
     requests_cut_off: int = 0  # cut off mid-body by the fault; not counted as received
+    worker_restarts: int = 0  # workers that exited on their own and were started again
     acks: tuple[tuple[str, int | None, float], ...] = ()
     receptions: tuple[tuple[str, float], ...] = ()
 
@@ -106,7 +113,7 @@ def run(
     receiver = CountingReceiver(hold_at=hold_at).start()
     network = TcpProxy(receiver.address) if fault == "partition" else None
     database = PostgresProxy(system.database_server) if fault == "drop-after-commit" else None
-    workers: list[Process] = []
+    supervisor: Supervisor | None = None
     acks: list[Ack] = []
     injected = _Fault()
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -116,7 +123,8 @@ def run(
             log_dir,
             database=database.address if database else None,
         )
-        workers.append(system.start_worker())
+        supervisor = Supervisor(system)
+        supervisor.start(WORKER)
         sender = threading.Thread(
             target=lambda: acks.extend(send_events(system.ingest_url, system.source_secret, ids))
         )
@@ -126,9 +134,10 @@ def run(
             if not receiver.triggered.wait(timeout=120):
                 raise RuntimeError(f"the receiver never got request {hold_at}")
             if fault == "kill-worker":
-                injected = _kill_worker(system, workers, receiver)
+                injected = _Fault(at=supervisor.kill(WORKER))
+                receiver.release()
             elif fault == "pause-worker":
-                injected = _pause_worker(system, workers, receiver)
+                injected = _pause_worker(system, supervisor, receiver)
             elif fault == "restart-postgres":
                 assert postgres_container is not None
                 injected = _restart_postgres(postgres_container, receiver, postgres_down_seconds)
@@ -142,8 +151,7 @@ def run(
                 injected = _partition(network, receiver, partition_seconds)
         sender.join()
         _observe(system, receiver, since=injected.at or started)
-        for w in workers:
-            system.stop_worker(w)
+        supervisor.close()
 
         fault_at = injected.at
         receptions = receiver.snapshot()
@@ -166,10 +174,13 @@ def run(
             commits_cut=database.commits_cut if database else None,
             fault_at_seconds=None if fault_at is None else _ms(fault_at - started),
             requests_cut_off=receiver.cut_off,
+            worker_restarts=supervisor.unexpected_exits,
             acks=tuple((a.event, a.status, _ms(a.at - started)) for a in acks),
             receptions=tuple((r.event, _ms(r.at - started)) for r in receptions),
         )
     finally:
+        if supervisor is not None:
+            supervisor.close()
         receiver.close()
         for proxy in (network, database):
             if proxy is not None:
@@ -181,24 +192,14 @@ def _ms(seconds: float) -> float:
     return round(seconds, 3)
 
 
-def _kill_worker(system: System, workers: list[Process], receiver: CountingReceiver) -> _Fault:
-    victim = workers[0]
-    victim.send_signal(signal.SIGKILL)
-    victim.wait()
+def _pause_worker(system: System, supervisor: Supervisor, receiver: CountingReceiver) -> _Fault:
+    victim = supervisor.process(WORKER)
+    signal_group(victim, signal.SIGSTOP)
     at = time.monotonic()
-    workers.append(system.start_worker())
-    receiver.release()
-    return _Fault(at=at)
-
-
-def _pause_worker(system: System, workers: list[Process], receiver: CountingReceiver) -> _Fault:
-    victim = workers[0]
-    victim.send_signal(signal.SIGSTOP)
-    at = time.monotonic()
-    workers.append(system.start_worker())
+    supervisor.start("worker-2")
     receiver.release()
     time.sleep(system.lease_seconds + PAUSE_PAST_LEASE_SECONDS)
-    victim.send_signal(signal.SIGCONT)
+    signal_group(victim, signal.SIGCONT)
     return _Fault(at=at, seconds=_ms(time.monotonic() - at))
 
 

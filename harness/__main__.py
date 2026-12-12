@@ -88,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"  acknowledged {m.acknowledged}, sender retries {m.sender_retries},"
                 f" missing {len(m.missing)}, duplicates {m.duplicates},"
-                f" recovery {m.recovery_seconds}",
+                f" recovery {m.recovery_seconds}, worker restarts {result.worker_restarts}",
                 file=sys.stderr,
                 flush=True,
             )

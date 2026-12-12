@@ -89,13 +89,20 @@ def _spread(values: list[float]) -> str:
     return f"{statistics.median(values):.1f} / {max(values):.1f}"
 
 
+def _title(key: str) -> str:
+    return key.replace("_", " ").capitalize()
+
+
 def summary(env: dict[str, Any], results: Sequence[RunResult]) -> str:
     m = env["machine"]
     versions = ", ".join(f"{k} {v}" for k, v in env["versions"].items())
     python = f"Python {m['python']} ({m['python_arch']}"
     python += ", under Rosetta 2)" if m["python_translated_by_rosetta"] else ")"
+    counts = list(dict.fromkeys(k for r in results for k in r.evidence))
     lines = [
         f"Run on {env['date']} with `{env['command']}`.",
+        "",
+        f"System under test: {', '.join(dict.fromkeys(r.system for r in results)) or '-'}.",
         "",
         f"Machine: {m['cpu']}, {m['logical_cpus']} logical CPUs, {m['memory_gib']} GiB,"
         f" {m['os']}, {python}. Versions: {versions}.",
@@ -117,13 +124,32 @@ def summary(env: dict[str, Any], results: Sequence[RunResult]) -> str:
         "- *Settled*: from the fault until the last request of any kind, duplicates included.",
         "- *Fault lasted*: for faults with a duration: the pause, the partition, or PostgreSQL"
         " from the start of its shutdown until it accepted connections again.",
-        "- *Results fenced out*: results the system refused because the worker reporting them"
-        " had lost its lease (the system's own count).",
+        "- *Worker restarts*: workers that exited on their own and were started again by the"
+        " harness's supervisor, as systemd or Kubernetes would. A worker killed by the fault is"
+        " not counted.",
+        *(
+            [
+                "- The last columns are the system's own counts, read from its tables after each"
+                " run and summed over the runs."
+            ]
+            if counts
+            else []
+        ),
+        *(
+            [
+                "- *Results fenced out*: results the system refused because the worker reporting"
+                " them had lost its lease."
+            ]
+            if "results_fenced_out" in counts
+            else []
+        ),
         "",
         "| Fault | Runs | Acknowledged | Sender retries | Missing"
         " | Duplicates (total / max in a run) | Recovery s (median / max)"
-        " | Settled s (median / max) | Fault lasted s (median / max) | Results fenced out |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        " | Settled s (median / max) | Fault lasted s (median / max) | Worker restarts"
+        + "".join(f" | {_title(k)}" for k in counts)
+        + " |",
+        "|---" * (10 + len(counts)) + "|",
     ]
     notes = []
     for fault in dict.fromkeys(r.fault for r in results):
@@ -142,12 +168,14 @@ def summary(env: dict[str, Any], results: Sequence[RunResult]) -> str:
         ]
         settled = [r.settled_seconds for r in runs if r.settled_seconds is not None]
         lasted = [r.fault_seconds for r in runs if r.fault_seconds is not None]
-        fenced = sum(r.evidence.get("results_fenced_out", 0) for r in runs)
         lines.append(
             f"| {fault} | {len(runs)} | {sum(r.measures.acknowledged for r in runs)}"
             f" | {sum(r.measures.sender_retries for r in runs)}"
             f" | {missing_text} | {sum(dups)} / {max(dups)} | {_spread(recovery)}"
-            f" | {_spread(settled)} | {_spread(lasted)} | {fenced} |"
+            f" | {_spread(settled)} | {_spread(lasted)}"
+            f" | {sum(r.worker_restarts for r in runs)}"
+            + "".join(f" | {sum(r.evidence.get(k, 0) for r in runs)}" for k in counts)
+            + " |"
         )
         cut = [r.commits_cut for r in runs if r.commits_cut is not None]
         if cut:

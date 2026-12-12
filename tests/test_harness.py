@@ -111,7 +111,10 @@ def test_summary_states_where_the_numbers_came_from(tmp_path: Path) -> None:
     env = report.environment({"hookgate": "abc123"}, ["python", "-m", "harness"])
     text = report.write(tmp_path, env, [result])
     assert "python -m harness" in text
-    assert "| kill-worker | 1 | 1 | 0 | 0 | 1 / 1 | 0.5 / 0.5 | 2.5 / 2.5 | - | 0 |" in text
+    assert "System under test: hookgate." in text
+    assert "| Worker restarts | Results fenced out |" in text
+    row = "| kill-worker | 1 | 1 | 0 | 0 | 1 / 1 | 0.5 / 0.5 | 2.5 / 2.5 | - | 0 | 0 |"
+    assert row in text
     raw = json.loads((tmp_path / "results.json").read_text())
     assert raw["runs"][0]["measures"]["duplicates"] == 1
     assert raw["environment"]["machine"]["logical_cpus"]
