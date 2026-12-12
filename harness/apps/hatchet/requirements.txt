@@ -1,0 +1,5 @@
+# Hatchet under the harness. Pinned: the report states these versions; the engine image is
+# pinned in harness/systems/hatchet.py.
+hatchet-sdk==2.0.3
+httpx==0.29.0
+waitress==3.0.2

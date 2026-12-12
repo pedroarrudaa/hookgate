@@ -18,6 +18,7 @@ from harness import envs, report, scenarios
 from harness.systems import System
 from harness.systems.absurd import AbsurdSystem
 from harness.systems.dbos import DBOSSystem
+from harness.systems.hatchet import HatchetSystem
 from harness.systems.hookgate import HookgateSystem
 from harness.systems.procrastinate import ProcrastinateSystem
 
@@ -26,6 +27,7 @@ SYSTEMS: dict[str, Callable[[str], System]] = {
     "procrastinate": ProcrastinateSystem,
     "dbos": DBOSSystem,
     "absurd": AbsurdSystem,
+    "hatchet": HatchetSystem,
 }
 
 
