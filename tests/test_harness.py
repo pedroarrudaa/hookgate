@@ -35,6 +35,24 @@ def test_harness_signatures_verify_with_hookgate() -> None:
     assert hookgate_signing.verify([key], headers, body, now=now) == "e1"
 
 
+def test_harness_verifies_what_hookgate_signs_and_refuses_the_rest() -> None:
+    secret = signing.new_secret()
+    body = b'{"id": "e1"}'
+    now = int(time.time())
+    good = hookgate_signing.sign(hookgate_signing.decode_secret(secret), "e1", now, body)
+
+    def check(msg_id: str = "e1", ts: int = now, sig: str = good, key: str = secret) -> bool:
+        return signing.verify(key, msg_id, str(ts), sig, body, now=now)
+
+    assert check()
+    assert check(sig="v1,bm90IGl0 " + good)  # one of several signatures
+    assert not check(msg_id="e2")
+    assert not check(msg_id="")
+    assert not check(ts=now - 301)  # outside the five-minute window
+    assert not check(sig=good.replace("v1,", "v2,"))
+    assert not check(key=signing.new_secret())
+
+
 def test_measure_counts_missing_duplicates_and_recovery() -> None:
     acks = [Ack("a", 202, 0.0), Ack("b", 202, 0.0), Ack("c", 202, 0.0), Ack("d", 503, 0.0)]
     receptions = [

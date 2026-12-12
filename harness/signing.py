@@ -17,12 +17,30 @@ def new_secret() -> str:
     return "whsec_" + base64.b64encode(secrets.token_bytes(32)).decode()
 
 
-def headers(secret: str, msg_id: str, timestamp: int, body: bytes) -> dict[str, str]:
+def _sign(secret: str, msg_id: str, timestamp: int, body: bytes) -> str:
     key = base64.b64decode(secret.removeprefix("whsec_"))
     content = f"{msg_id}.{timestamp}.".encode() + body
-    signature = base64.b64encode(hmac.new(key, content, hashlib.sha256).digest()).decode()
+    return base64.b64encode(hmac.new(key, content, hashlib.sha256).digest()).decode()
+
+
+def headers(secret: str, msg_id: str, timestamp: int, body: bytes) -> dict[str, str]:
     return {
         "webhook-id": msg_id,
         "webhook-timestamp": str(timestamp),
-        "webhook-signature": f"v1,{signature}",
+        "webhook-signature": f"v1,{_sign(secret, msg_id, timestamp, body)}",
     }
+
+
+def verify(
+    secret: str, msg_id: str, timestamp: str, signature: str, body: bytes, *, now: int
+) -> bool:
+    """What the ingest apps of the other systems check, so every system does the same work per
+    webhook: a valid v1 signature and a timestamp within five minutes."""
+    if not msg_id or not timestamp.isdigit() or abs(now - int(timestamp)) > 300:
+        return False
+    expected = _sign(secret, msg_id, int(timestamp), body)
+    return any(
+        hmac.compare_digest(expected, part.removeprefix("v1,"))
+        for part in signature.split()
+        if part.startswith("v1,")
+    )

@@ -46,6 +46,8 @@ ignore = ["S101"]  # assert is how pytest works
 strict = true
 python_version = "3.12"
 packages = ["hookgate", "harness"]
+# Each system's app runs in its own environment, with packages this one does not have.
+exclude = ["^harness/apps/"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

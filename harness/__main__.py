@@ -1,7 +1,8 @@
 """``python -m harness``: run fault scenarios against a system and write the results.
 
 The database URL needs the right to create databases: each run gets a fresh one and drops it
-afterwards.
+afterwards. Systems other than hookgate run in their own Python environment, built on first use
+(or ahead of time with ``--prepare``).
 """
 
 from __future__ import annotations
@@ -9,15 +10,29 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from harness import report, scenarios
+from harness import envs, report, scenarios
+from harness.systems import System
 from harness.systems.hookgate import HookgateSystem
+from harness.systems.procrastinate import ProcrastinateSystem
+
+SYSTEMS: dict[str, Callable[[str], System]] = {
+    "hookgate": HookgateSystem,
+    "procrastinate": ProcrastinateSystem,
+}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m harness", description=__doc__)
+    parser.add_argument("--system", choices=SYSTEMS, default="hookgate", help="default: hookgate")
+    parser.add_argument(
+        "--prepare",
+        action="store_true",
+        help="only build the system's Python environment, then exit",
+    )
     parser.add_argument(
         "--database-url",
         default=os.environ.get("HOOKGATE_HARNESS_DATABASE_URL"),
@@ -57,6 +72,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--out", type=Path, help="default: results/<UTC date and time>")
     args = parser.parse_args(argv)
+    if args.prepare:
+        if envs.app_dir(args.system).exists():
+            print(envs.prepare(args.system))
+        return 0
     if not args.database_url:
         parser.error("no database: pass --database-url or set HOOKGATE_HARNESS_DATABASE_URL")
     faults = args.fault or list(scenarios.FAULTS)
@@ -67,8 +86,12 @@ def main(argv: list[str] | None = None) -> int:
 
     out = args.out or Path("results") / datetime.now(UTC).strftime("%Y-%m-%dT%H%M%SZ")
     command = ["python", "-m", "harness", *(sys.argv[1:] if argv is None else argv)]
-    probe = HookgateSystem(args.database_url)
+    make_system = SYSTEMS[args.system]
+    probe = make_system(args.database_url)
+    if envs.app_dir(args.system).exists():
+        envs.prepare(args.system)
     settings = {
+        "system": args.system,
         **probe.settings,
         "events": args.events,
         "rate": args.rate,
@@ -83,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
         for seed in range(args.seed, args.seed + args.runs):
             print(f"{fault}, seed {seed} ...", file=sys.stderr, flush=True)
             result = scenarios.run(
-                HookgateSystem(args.database_url),
+                make_system(args.database_url),
                 fault=fault,
                 seed=seed,
                 events=args.events,
