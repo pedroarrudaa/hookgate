@@ -30,6 +30,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--events", type=int, default=200, help="webhooks per run")
     parser.add_argument("--seed", type=int, default=1, help="seed of the first run")
     parser.add_argument(
+        "--rate",
+        type=float,
+        default=scenarios.SEND_RATE,
+        help="webhooks a second the sender keeps to; 0 sends each one as soon as ingest has"
+        " answered the one before (how the cycle 2 results were measured)",
+    )
+    parser.add_argument(
         "--postgres-container",
         default=os.environ.get("HOOKGATE_HARNESS_POSTGRES_CONTAINER"),
         help="Docker container of the PostgreSQL server, for restart-postgres; it is stopped"
@@ -64,6 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = {
         **probe.settings,
         "events": args.events,
+        "rate": args.rate,
         "pause_seconds": probe.lease_seconds + scenarios.PAUSE_PAST_LEASE_SECONDS,
         "partition_seconds": args.partition_seconds,
         "postgres_down_seconds": args.postgres_down_seconds,
@@ -83,6 +91,7 @@ def main(argv: list[str] | None = None) -> int:
                 partition_seconds=args.partition_seconds,
                 postgres_container=args.postgres_container,
                 postgres_down_seconds=args.postgres_down_seconds,
+                rate=args.rate or None,
             )
             m = result.measures
             print(

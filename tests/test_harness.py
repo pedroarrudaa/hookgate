@@ -172,6 +172,22 @@ def test_sender_retries_with_the_same_webhook_id_until_acknowledged() -> None:
     assert _Flaky.seen == ["e1", "e1", "e1"]
 
 
+def test_sender_keeps_to_its_rate() -> None:
+    _Flaky.failures, _Flaky.seen = 0, []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Flaky)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/"
+        started = time.monotonic()
+        acks = send_events(url, signing.new_secret(), [f"e{i}" for i in range(6)], rate=20)
+        elapsed = time.monotonic() - started
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert all(a.acknowledged for a in acks)
+    assert elapsed >= 5 / 20  # the sixth event goes out 0.25 s after the first
+
+
 def test_tcp_proxy_partition_drops_everything_and_heal_lets_new_connections_through() -> None:
     receiver = CountingReceiver().start()
     proxy = TcpProxy(receiver.address)

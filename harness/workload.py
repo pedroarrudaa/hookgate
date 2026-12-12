@@ -7,6 +7,15 @@ say so is then asked again, and has to recognise the id rather than store the ev
 
 Only acknowledged events count when the harness looks for lost work: an event never
 acknowledged was never promised.
+
+With a rate, the sender keeps a schedule: event ``i`` goes out no earlier than ``i / rate``
+seconds after the first. A fixed rate, below what every system under test can take, makes the
+workload the same for all of them, so a fault lands at the same point of it whichever system is
+measured. Without one, the sender goes as fast as ingest answers, and a fault that fires at the
+receiver's ``n``-th request finds the sender finished for a system that delivers slowly and
+still sending for one that delivers fast. The sender is sequential: a slow answer or a retry
+delays the events behind it, which then go out as fast as ingest answers until they are back on
+schedule.
 """
 
 from __future__ import annotations
@@ -48,10 +57,14 @@ def send_events(
     *,
     timeout: float = 5.0,
     retry_for: float = RETRY_FOR_SECONDS,
+    rate: float | None = None,
 ) -> list[Ack]:
     acks: list[Ack] = []
+    start = time.monotonic()
     with httpx.Client(timeout=timeout) as client:
-        for event in ids:
+        for i, event in enumerate(ids):
+            if rate:
+                time.sleep(max(0.0, start + i / rate - time.monotonic()))
             body = json.dumps({"id": event}).encode()
             give_up = time.monotonic() + retry_for
             delay = FIRST_RETRY_DELAY

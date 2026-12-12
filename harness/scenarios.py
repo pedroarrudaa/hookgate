@@ -58,6 +58,7 @@ FAULTS = (
 PAUSE_PAST_LEASE_SECONDS = 2.0
 PARTITION_SECONDS = 10.0
 POSTGRES_DOWN_SECONDS = 10.0
+SEND_RATE = 50.0  # webhooks a second: 200 take 4 s, well within every system measured
 QUIET_SECONDS = 2.0  # the receiver must be this quiet, and the system idle, to end a run
 OBSERVE_LIMIT_SECONDS = 180.0  # after the fault; whatever has not arrived by then is stuck
 WORKER = "worker-1"
@@ -102,6 +103,7 @@ def run(
     partition_seconds: float = PARTITION_SECONDS,
     postgres_container: str | None = None,
     postgres_down_seconds: float = POSTGRES_DOWN_SECONDS,
+    rate: float | None = None,
 ) -> RunResult:
     if fault not in FAULTS:
         raise ValueError(f"unknown fault {fault!r}; choose from {', '.join(FAULTS)}")
@@ -126,7 +128,9 @@ def run(
         supervisor = Supervisor(system)
         supervisor.start(WORKER)
         sender = threading.Thread(
-            target=lambda: acks.extend(send_events(system.ingest_url, system.source_secret, ids))
+            target=lambda: acks.extend(
+                send_events(system.ingest_url, system.source_secret, ids, rate=rate)
+            )
         )
         started = time.monotonic()
         sender.start()
