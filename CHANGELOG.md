@@ -56,6 +56,23 @@ Notable changes to this project. The format follows
     versions and the settings of the system under test;
   - first results in `docs/results/` and the README;
   - ADR-0003 (the harness measures from outside, with real faults).
+- Harness, cycle 3 (first part): other systems under the same faults.
+  - `--system procrastinate` measures Procrastinate 3.12.0 in its own virtual environment
+    (`harness/apps/procrastinate`, built with `--prepare` or on first use); its ingest app
+    keeps hookgate's contract (signature checked, webhook id stored once, 2xx only after the
+    commit), and a periodic task retries jobs whose worker has been silent for 8 s, the same
+    budget as hookgate's lease;
+  - workers run under a supervisor that restarts any worker that exits on its own, as systemd
+    or Kubernetes would, and counts the restarts;
+  - the sender keeps a fixed rate, 50 webhooks a second by default, so a fault lands at the
+    same point of the workload whichever system is measured; `--rate 0` restores the old
+    sender;
+  - a new measure, the longest wait: from an event's acknowledgement to its first arrival;
+  - the report names the system under test, records this repository's commit for every
+    system, shows each system's own counts, and leaves the output folder (a local path) out of
+    the recorded command;
+  - first results next to hookgate in `docs/results/` and the README;
+  - ADR-0004 (other systems run in their own environments, under the same contract).
 
 ### Changed
 

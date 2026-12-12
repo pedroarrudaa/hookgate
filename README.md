@@ -169,6 +169,82 @@ What the numbers say:
 - **After a 10 s `partition`,** delivery resumes with the next retry, 4 to 5 s after the
   partition ends (full-jitter backoff).
 
+### Next to Procrastinate
+
+The same harness runs other systems built on PostgreSQL
+([ADR-0004](docs/adr/0004-other-systems-under-the-harness.md)). The first is [Procrastinate](https://github.com/procrastinate-org/procrastinate) 3.12.0, a
+Python task queue. Each system gets a small app written from its own documentation
+([`harness/apps/procrastinate`](harness/apps/procrastinate)), runs in its own virtual
+environment, and keeps hookgate's ingest contract: signature checked, webhook id stored once,
+2xx only after the commit. Workers run under a supervisor that restarts any worker that exits on
+its own, as systemd or Kubernetes would, and counts it. The sender keeps a fixed rate, so a
+fault lands at the same point of the workload for both systems.
+
+Results, 20 runs per fault, 200 webhooks per run sent at 50 a second, so 4,000 acknowledged
+events per fault and system:
+
+| Fault | System | Lost | Duplicate requests (total / most in a run) | Longest wait s (median / max) | Worker restarts |
+|---|---|---|---|---|---|
+| none | hookgate | 0 | 0 / 0 | 0.2 / 0.2 | 0 |
+| | Procrastinate | 0 | 0 / 0 | 0.2 / 0.3 | 0 |
+| `kill-worker` | hookgate | 0 | 88 / 6 | 0.2 / 8.2 | 0 |
+| | Procrastinate | 0 | 20 / 1 | 0.3 / 0.3 | 0 |
+| `pause-worker` | hookgate | 0 | 87 / 6 | 0.2 / 8.2 | 0 |
+| | Procrastinate | 0 | 20 / 1 | 0.3 / 0.3 | 0 |
+| `restart-postgres` | hookgate | 0 | 0 / 0 | 10.2 / 10.3 | 0 |
+| | Procrastinate | 0 | 0 / 0 | 4.8 / 16.0 | 20 |
+| `drop-after-commit` | hookgate | 0 | 0 / 0 | 0.2 / 0.2 | 0 |
+| | Procrastinate | 0 | 0 / 0 | 0.8 / 1.1 | 20 |
+| `partition` | hookgate | 0 | 22 / 2 | 14.2 / 14.5 | 0 |
+| | Procrastinate | 0 | 20 / 1 | 12.6 / 12.8 | 0 |
+
+*Longest wait*: the longest any acknowledged event waited between its acknowledgement and its
+first arrival. *Worker restarts*: workers that exited on their own and were started again by
+the supervisor; a worker killed by the fault is not counted.
+
+Run on 2026-12-12 (UTC) with `python -m harness --system procrastinate --runs 20 --events 200
+--seed 1` (31 minutes) and the same with `--system hookgate` (28 minutes), both with
+`--postgres-container` and an output folder, on the machine above. The harness and hookgate were
+at `e8ba8a7`; Procrastinate 3.12.0 with psycopg 3.3.10; PostgreSQL 17.12. Settings: hookgate's
+lease 8 s; for Procrastinate, a job counts as stalled after 8 s without its worker's heartbeat
+(default 30 s), the heartbeat every 2 s, and a periodic task retries stalled jobs every second.
+Both: connect timeout 1 s, read timeout 2 s, 8 jobs at once per worker, 12 attempts. The pause
+lasts the time each system may take to notice a silent worker, plus 2 s: 10 s for hookgate, 13 s
+for Procrastinate. Summaries and raw timelines are in
+[docs/results/2026-12-12-cycle-3-procrastinate](docs/results/2026-12-12-cycle-3-procrastinate).
+
+What the numbers say:
+
+- **Neither system lost an acknowledged event**, in 240 runs.
+- **Duplicates follow what is in flight when the fault hits.** hookgate's worker polls every
+  0.1 s and sends what is due in one batch, and a kill or pause cost 1 to 6 duplicates a run.
+  Procrastinate starts each job when PostgreSQL notifies it; at 50 a second it had one job in
+  flight, and each kill or pause cost exactly one. Both resend whatever the receiver got but
+  the worker could not record.
+- **hookgate's batches also wait out a lease.** In 3 of 20 `kill-worker` runs and 7 of 20
+  `pause-worker` runs, hookgate's worker had claimed deliveries it had not sent yet, and they
+  waited for the 8 s lease. Procrastinate claims a job only when it starts it: no event waited
+  more than 0.3 s.
+- **A paused hookgate worker still sends late copies.** After SIGCONT it sent 16 requests in 7
+  of 20 runs for deliveries already made; fencing refused its 87 late results.
+  Procrastinate's paused worker sent nothing late: its one job had already been answered.
+- **Procrastinate's worker exits when it loses the database,** once in each `restart-postgres`
+  and `drop-after-commit` run, and the supervisor started it again
+  ([procrastinate#1523](https://github.com/procrastinate-org/procrastinate/issues/1523)). Run
+  without something that restarts it, delivery stops.
+- **After PostgreSQL came back, Procrastinate's first delivery came 4.4 to 6.4 s later (median
+  5.0), hookgate's 0.0 to 1.1 s later.** Procrastinate's worker waits to record its jobs
+  before it exits, and its connection pool retries after 1, 2, 4 and 8 s. The worker log is
+  consistent with that: four connections, each failing once while the server shut down and
+  three times while it was down. hookgate's longest wait is longer here (10.2 s): it polls, so
+  an event committed as the server was stopping waited out the outage. That happened to
+  Procrastinate in one run, its 16.0 s.
+- **Recovering a dead worker's jobs is left to the user in Procrastinate.** Its documentation
+  gives the periodic task to write; without it, the killed worker's job would stay in `doing`.
+
+The table under "Under failure" above was measured before the sender kept a fixed rate; to send
+that workload again, add `--rate 0`.
+
 Run it yourself. The server named by `--postgres-container` is stopped and started, so use one
 kept for testing:
 
@@ -176,7 +252,11 @@ kept for testing:
 docker compose up -d --wait
 export HOOKGATE_HARNESS_DATABASE_URL=postgresql://hookgate:hookgate@127.0.0.1:54329/hookgate_test
 .venv/bin/python -m harness --postgres-container "$(docker compose ps -q postgres)" --runs 20
+.venv/bin/python -m harness --system procrastinate --postgres-container "$(docker compose ps -q postgres)" --runs 20
 ```
+
+The first run with `--system procrastinate` builds its environment in
+`harness/apps/procrastinate/.venv`; `--prepare` builds it without running anything.
 
 ## Run the tests
 
@@ -193,7 +273,9 @@ status codes and delays.
 Without `HOOKGATE_TEST_DATABASE_URL` they are skipped and only the pure-logic tests run.
 The harness tests start real hookgate processes and inject each fault once. The one that
 stops and starts PostgreSQL runs only when told which container to use:
-`HOOKGATE_TEST_POSTGRES_CONTAINER="$(docker compose ps -q postgres)"`.
+`HOOKGATE_TEST_POSTGRES_CONTAINER="$(docker compose ps -q postgres)"`. The Procrastinate
+tests run once its environment exists:
+`.venv/bin/python -m harness --system procrastinate --prepare`.
 
 ## Roadmap
 
