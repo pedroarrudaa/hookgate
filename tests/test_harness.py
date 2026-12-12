@@ -150,6 +150,18 @@ def test_summary_states_where_the_numbers_came_from(tmp_path: Path) -> None:
     assert raw["environment"]["machine"]["logical_cpus"]
 
 
+def test_recorded_command_hides_passwords_and_the_output_folder() -> None:
+    argv = ["--database-url", "postgresql://u:secret@h/db", "--out", "/Users/someone/r", "--runs"]
+    assert report.redact(argv) == [
+        "--database-url",
+        "postgresql://u:***@h/db",
+        "--out",
+        "<out>",
+        "--runs",
+    ]
+    assert report.redact(["--out=/Users/someone/r"]) == ["--out=<out>"]
+
+
 def test_unknown_fault_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unknown fault"):
         scenarios.run(

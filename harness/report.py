@@ -67,8 +67,16 @@ def machine() -> dict[str, Any]:
 
 
 def redact(argv: Sequence[str]) -> list[str]:
-    """The command as run, without the password of any database URL in it."""
-    return [re.sub(r"(://[^:/@\s]+):[^@\s]+@", r"\1:***@", a) for a in argv]
+    """The command as run, without the password of any database URL in it, and without the
+    output folder: a local path, which can carry the user's name, and no part of the run."""
+    redacted: list[str] = []
+    for arg in argv:
+        if redacted and redacted[-1] == "--out":
+            arg = "<out>"
+        elif arg.startswith("--out="):
+            arg = "--out=<out>"
+        redacted.append(re.sub(r"(://[^:/@\s]+):[^@\s]+@", r"\1:***@", arg))
+    return redacted
 
 
 def environment(
