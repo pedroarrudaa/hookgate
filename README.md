@@ -10,8 +10,10 @@ It verifies each inbound webhook, stores it exactly once, and delivers it to eve
 destination with signed requests, retries with jittered backoff, and a dead-letter state you
 can replay from. The only infrastructure it needs is PostgreSQL.
 
-> **Status: cycle 1.** Ingest, the delivery worker and the `hookgate` command work end to end
-> against PostgreSQL. The fault-injection harness is next; see the [roadmap](#roadmap).
+> **Status: cycle 2.** Ingest, the delivery worker and the `hookgate` command work end to end
+> against PostgreSQL, and a fault-injection harness measures them under five faults
+> ([results](#under-failure)). Running the same harness against other PostgreSQL-backed
+> systems is next; see the [roadmap](#roadmap).
 
 ## How it works
 
@@ -35,6 +37,7 @@ flowchart LR
 | Delivered at least once, even if a worker dies | Time-limited leases; an expired lease makes the row claimable again |
 | Workers never block each other or double-claim | `FOR UPDATE SKIP LOCKED` in the claim query |
 | A slow worker cannot overwrite a newer result | A fresh fencing token per claim; updates require the current token |
+| A result is recorded once, even when the connection breaks around the COMMIT | The worker keeps a result until it is recorded; the store recognises a result already accepted under the same token |
 | A struggling receiver is not stampeded | Capped exponential backoff with full jitter |
 | Only real senders get in | Standard Webhooks HMAC-SHA256, constant-time compare, ±5 min window, key rotation |
 
@@ -93,9 +96,87 @@ worker refuses a lease shorter than the connect and read timeouts plus 5 seconds
 - `Retry-After` from the receiver is not honoured yet; the backoff schedule decides.
 - A receiver that sends its response headers a few bytes at a time can keep an attempt open past
   its lease. The fencing token keeps the record correct, but the event may be delivered twice.
+- A worker that stops for longer than its lease (a long pause, a frozen VM) can send requests
+  when it resumes, for deliveries another worker has already made. Its results are refused,
+  but the receiver gets the request ([measured](#under-failure)). Deduplicate on `webhook-id`.
 - Source and destination secrets are stored in plain text in the database.
 - hookgate does not terminate TLS; put it behind a reverse proxy.
 - No per-key ordering (cycle 4) and no dead-letter replay (cycle 5) yet.
+
+## Under failure
+
+A fault-injection harness ([`harness/`](harness), [ADR-0003](docs/adr/0003-fault-injection-harness.md))
+measures hookgate from the outside. It starts hookgate with the `hookgate` command, sends
+signed webhooks to ingest and retries them like a real sender, and counts every request that
+reaches a receiver. When the receiver gets its *n*-th request (*n* drawn from the seed), it
+injects one fault while deliveries are in flight:
+
+| Fault | What happens |
+|---|---|
+| `kill-worker` | The only worker gets SIGKILL; a replacement starts at once |
+| `pause-worker` | The worker gets SIGSTOP; a second worker starts; the first gets SIGCONT after its leases have expired |
+| `restart-postgres` | The PostgreSQL server is stopped (fast shutdown), stays down for 10 s, then starts again |
+| `drop-after-commit` | A proxy that reads the PostgreSQL wire protocol closes every open connection right after the server confirms its next COMMIT |
+| `partition` | A proxy between the worker and the receiver drops everything for 10 s, then lets new connections through |
+
+Results, 20 runs per fault and 200 webhooks per run, so 4,000 acknowledged events per fault:
+
+| Fault | Lost | Duplicate requests (total / most in a run) | Recovery s (median / max) | Sender retries |
+|---|---|---|---|---|
+| none | 0 | 0 / 0 | - | 0 |
+| `kill-worker` | 0 | 140 / 8 | 0.5 / 8.1 | 0 |
+| `pause-worker` | 0 | 141 / 8 | 0.5 / 8.1 | 0 |
+| `restart-postgres` | 0 | 0 / 0 | 11.6 / 11.7 | 180 |
+| `drop-after-commit` | 0 | 0 / 0 | 9.7 / 9.9 | 160 |
+| `partition` | 0 | 22 / 2 | 14.9 / 15.1 | 0 |
+
+*Lost*: acknowledged by ingest, never received. *Duplicate requests*: requests beyond the
+first for the same event; no event arrived more than twice. *Recovery*: from the fault until
+every acknowledged event had arrived at least once.
+
+Run on 2026-12-12 (UTC) with `python -m harness --runs 20 --events 200 --seed 1`, in 25
+minutes, on an Apple M4 Pro (12 logical CPUs, 24 GiB, macOS 15.7) with Python 3.12.2 (an
+x86_64 build, under Rosetta 2) and PostgreSQL 17.12 in Docker. hookgate was at `6341029`; the
+report says `6341029-dirty` because this README, the changelog and ADR-0003 were being edited
+during the run, and no code differed. Settings: lease 8 s, connect timeout 1 s, read timeout
+2 s, 8 requests in flight per worker. The summary, the settings and the raw timeline of every
+run are in [docs/results/2026-12-12-cycle-2](docs/results/2026-12-12-cycle-2).
+
+What the numbers say:
+
+- **Nothing acknowledged was lost**, under any fault, in 120 runs.
+- **Duplicates are what at-least-once costs**, and each one is a request the receiver got
+  while hookgate could not record the answer: the requests in flight when a worker was killed
+  or paused (up to 8, the worker's concurrency), or the ones the receiver had already answered
+  when the partition began (1 or 2). Deduplicate on `webhook-id`.
+- **A crash costs at most one lease.** After `kill-worker`, every event had arrived within
+  0.7 s in 14 of 20 runs. In the other 6 it took 8.0 to 8.1 s: the killed worker had claimed
+  deliveries it had not sent yet, and they waited for the lease to expire (8 s here, 60 s by
+  default).
+- **A paused worker can still send after losing its lease.** In 8 of 20 `pause-worker` runs
+  the paused worker, once resumed, sent 1 to 5 requests for deliveries a second worker had
+  already made, 24 in all. Fencing kept the record right (141 late results refused), but it
+  cannot recall a request already on the wire.
+- **`restart-postgres` found two bugs in the worker, both fixed.** After an outage longer
+  than the lease, the worker claimed its own deliveries again and sent them before recording
+  the answers it held; and when the server shut down while a result was being recorded, the
+  result was dropped and the delivery sent again. The worker now records first, keeps a result until it is recorded, and
+  the store recognises a result recorded twice.
+- **`drop-after-commit` is the ambiguous commit.** Ingest answered 503 for events it had in
+  fact stored, and the sender's retry got 200 as a duplicate: the receiver got every event
+  exactly once. The 9.7 s recovery is the sender's: its next event met each of ingest's 8
+  connections in turn, each cut after its next COMMIT, and waited out 8 retries.
+- **After a 10 s `partition`,** delivery resumes with the next retry, 4 to 5 s after the
+  partition ends (full-jitter backoff).
+
+Run it yourself. The server named by `--postgres-container` is stopped and started, so use one
+kept for testing:
+
+```bash
+docker compose up -d --wait
+export HOOKGATE_HARNESS_DATABASE_URL=postgresql://hookgate:hookgate@127.0.0.1:54329/hookgate_test
+.venv/bin/python -m harness --postgres-container "$(docker compose ps -q postgres)" --runs 20
+```
 
 ## Run the tests
 
@@ -110,6 +191,9 @@ workers racing for the same 300 deliveries; eight senders racing with the same w
 The worker tests deliver to a real HTTP receiver on localhost that answers with scripted
 status codes and delays.
 Without `HOOKGATE_TEST_DATABASE_URL` they are skipped and only the pure-logic tests run.
+The harness tests start real hookgate processes and inject each fault once. The one that
+stops and starts PostgreSQL runs only when told which container to use:
+`HOOKGATE_TEST_POSTGRES_CONTAINER="$(docker compose ps -q postgres)"`.
 
 ## Roadmap
 
@@ -117,7 +201,7 @@ Each cycle is one feature with its tests.
 
 - [x] **0.** Signatures, retry schedule, PostgreSQL queue (ingest, claim, complete, fail, reap)
 - [x] **1.** HTTP ingest endpoint and a delivery worker (timeouts, which status codes retry)
-- [ ] **2.** Fault-injection harness: one workload (each job makes one HTTP call to a receiver
+- [x] **2.** Fault-injection harness: one workload (each job makes one HTTP call to a receiver
       that counts what it gets) and five faults: kill the worker mid-delivery, restart
       PostgreSQL, drop the connection right after a commit, partition the worker from the
       receiver, and let a lease expire while the worker is paused. Run against hookgate and

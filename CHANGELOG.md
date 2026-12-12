@@ -40,17 +40,35 @@ Notable changes to this project. The format follows
   `worker`. Secrets are generated when not given and checked before they are stored.
 - ADR-0002 (synchronous ingest and worker, on waitress and httpx). New runtime dependencies:
   httpx and waitress.
-- Fault-injection harness, `python -m harness` (cycle 2, first part):
-  - sends signed webhooks to ingest and keeps which ones were acknowledged;
+- Fault-injection harness, `python -m harness` (cycle 2):
+  - sends signed webhooks to ingest and retries like a real sender (5xx, 429 or no answer, same
+    webhook id, up to 30 s); keeps which ones were acknowledged;
   - a counting receiver records every request before answering, and can hold requests so the
-    fault lands while work is in flight;
-  - faults on real processes: `kill-worker` (SIGKILL mid-delivery, then a replacement) and
-    `pause-worker` (SIGSTOP past the lease, a second worker, then SIGCONT);
-  - measures acknowledged events lost, duplicate requests, recovery time and time until the
-    last request; writes the raw timeline of every run, the machine and the versions;
+    fault lands while work is in flight; a request cut off mid-body is counted apart;
+  - five faults on real processes, a real PostgreSQL and real sockets: `kill-worker` (SIGKILL
+    mid-delivery, then a replacement), `pause-worker` (SIGSTOP past the lease, a second worker,
+    then SIGCONT), `restart-postgres` (the server stopped for 10 s, then started),
+    `drop-after-commit` (a proxy reading the PostgreSQL wire protocol closes each connection
+    right after its next COMMIT) and `partition` (a proxy drops everything between the workers
+    and the receiver for 10 s);
+  - measures acknowledged events lost, duplicate requests, sender retries, recovery time and
+    time until the last request; writes the raw timeline of every run, the machine, the
+    versions and the settings of the system under test;
+  - first results in `docs/results/` and the README;
   - ADR-0003 (the harness measures from outside, with real faults).
 
 ### Changed
 
 - Roadmap: the fault-injection harness and the comparative benchmark move to cycles 2 and 3,
   ahead of per-key ordering and dead-letter replay.
+
+### Fixed
+
+- Worker: after a database outage longer than the lease, it claimed its own deliveries again
+  and sent them a second time before recording the results it already held. It now records
+  finished requests before claiming more. Found by the harness's `restart-postgres` fault.
+- Worker: when the database failed while it was recording a result, the result was dropped and
+  the delivery sent again after its lease. The result is now kept and recorded after
+  reconnecting, and `complete` and `fail` recognise a result already accepted under the same
+  lease token, so recording it twice (after a COMMIT whose confirmation was lost) changes
+  nothing. Found by the same fault.
