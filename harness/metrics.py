@@ -20,6 +20,10 @@ class Measures:
     duplicates: int  # requests beyond the first per event: side effects that happened twice
     max_copies: int  # the most times any one event arrived
     recovery_seconds: float | None  # fault -> first arrival of the last acknowledged event
+    # The longest any acknowledged event waited from its acknowledgement to its first arrival.
+    # Unlike recovery, it does not grow with the time the sender is still sending after the
+    # fault. None when an event is missing: its wait has no end.
+    longest_wait_seconds: float | None = None
 
 
 def measure(
@@ -35,6 +39,13 @@ def measure(
     recovery = None
     if fault_at is not None and acknowledged and not missing:
         recovery = max(0.0, max(first_arrival[e] for e in acknowledged) - fault_at)
+    longest_wait = None
+    if not missing:
+        # An event can arrive before its acknowledgement reaches the sender: no wait.
+        longest_wait = max(
+            (max(0.0, first_arrival[a.event] - a.at) for a in acks if a.acknowledged),
+            default=0.0,
+        )
 
     return Measures(
         sent=len(acks),
@@ -45,4 +56,5 @@ def measure(
         duplicates=sum(copies.values()) - len(copies),
         max_copies=max(copies.values(), default=0),
         recovery_seconds=recovery,
+        longest_wait_seconds=longest_wait,
     )

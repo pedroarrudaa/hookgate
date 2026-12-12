@@ -49,6 +49,7 @@ def test_measure_counts_missing_duplicates_and_recovery() -> None:
     assert m.missing == ("c",)
     assert (m.duplicates, m.max_copies) == (2, 3)
     assert m.recovery_seconds is None  # not every acknowledged event arrived
+    assert m.longest_wait_seconds is None
 
 
 def test_measure_recovery_is_fault_to_first_arrival_of_the_last_event() -> None:
@@ -57,6 +58,17 @@ def test_measure_recovery_is_fault_to_first_arrival_of_the_last_event() -> None:
     m = measure(acks, receptions, fault_at=2.0)
     assert m.missing == ()
     assert m.recovery_seconds == 2.0  # b first arrived at 4.0; its copy at 9.0 is a duplicate
+    assert m.longest_wait_seconds == 4.0  # b, acknowledged at 0.0
+
+
+def test_longest_wait_runs_from_each_acknowledgement() -> None:
+    # c is acknowledged after the fault and arrives 0.5 s later; a, acknowledged before it,
+    # waits 6 s; b arrives before the sender hears its acknowledgement, which is no wait.
+    acks = [Ack("a", 202, 1.0), Ack("b", 202, 2.0), Ack("c", 202, 5.0)]
+    receptions = [Reception("b", 1.5), Reception("c", 5.5), Reception("a", 7.0)]
+    m = measure(acks, receptions, fault_at=3.0)
+    assert m.longest_wait_seconds == 6.0
+    assert measure(acks, receptions[:2], fault_at=3.0).longest_wait_seconds is None
 
 
 def _post(url: str, event: str) -> int:
@@ -113,7 +125,7 @@ def test_summary_states_where_the_numbers_came_from(tmp_path: Path) -> None:
     assert "python -m harness" in text
     assert "System under test: hookgate." in text
     assert "| Worker restarts | Results fenced out |" in text
-    row = "| kill-worker | 1 | 1 | 0 | 0 | 1 / 1 | 0.5 / 0.5 | 2.5 / 2.5 | - | 0 | 0 |"
+    row = "| kill-worker | 1 | 1 | 0 | 0 | 1 / 1 | 0.5 / 0.5 | 1.0 / 1.0 | 2.5 / 2.5 | - | 0 | 0 |"
     assert row in text
     raw = json.loads((tmp_path / "results.json").read_text())
     assert raw["runs"][0]["measures"]["duplicates"] == 1

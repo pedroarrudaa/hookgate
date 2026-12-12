@@ -121,6 +121,9 @@ def summary(env: dict[str, Any], results: Sequence[RunResult]) -> str:
         " system reports for them.",
         "- *Duplicates*: requests beyond the first for the same event.",
         "- *Recovery*: from the fault until every acknowledged event had arrived at least once.",
+        "- *Longest wait*: the longest any acknowledged event waited between its"
+        " acknowledgement and its first arrival. Unlike recovery, it does not grow with the time"
+        " the sender is still sending after the fault.",
         "- *Settled*: from the fault until the last request of any kind, duplicates included.",
         "- *Fault lasted*: for faults with a duration: the pause, the partition, or PostgreSQL"
         " from the start of its shutdown until it accepted connections again.",
@@ -146,10 +149,11 @@ def summary(env: dict[str, Any], results: Sequence[RunResult]) -> str:
         "",
         "| Fault | Runs | Acknowledged | Sender retries | Missing"
         " | Duplicates (total / max in a run) | Recovery s (median / max)"
-        " | Settled s (median / max) | Fault lasted s (median / max) | Worker restarts"
+        " | Longest wait s (median / max) | Settled s (median / max)"
+        " | Fault lasted s (median / max) | Worker restarts"
         + "".join(f" | {_title(k)}" for k in counts)
         + " |",
-        "|---" * (10 + len(counts)) + "|",
+        "|---" * (11 + len(counts)) + "|",
     ]
     notes = []
     for fault in dict.fromkeys(r.fault for r in results):
@@ -166,13 +170,18 @@ def summary(env: dict[str, Any], results: Sequence[RunResult]) -> str:
         recovery = [
             r.measures.recovery_seconds for r in runs if r.measures.recovery_seconds is not None
         ]
+        waits = [
+            r.measures.longest_wait_seconds
+            for r in runs
+            if r.measures.longest_wait_seconds is not None
+        ]
         settled = [r.settled_seconds for r in runs if r.settled_seconds is not None]
         lasted = [r.fault_seconds for r in runs if r.fault_seconds is not None]
         lines.append(
             f"| {fault} | {len(runs)} | {sum(r.measures.acknowledged for r in runs)}"
             f" | {sum(r.measures.sender_retries for r in runs)}"
             f" | {missing_text} | {sum(dups)} / {max(dups)} | {_spread(recovery)}"
-            f" | {_spread(settled)} | {_spread(lasted)}"
+            f" | {_spread(waits)} | {_spread(settled)} | {_spread(lasted)}"
             f" | {sum(r.worker_restarts for r in runs)}"
             + "".join(f" | {sum(r.evidence.get(k, 0) for r in runs)}" for k in counts)
             + " |"
