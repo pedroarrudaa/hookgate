@@ -73,6 +73,24 @@ Notable changes to this project. The format follows
     the recorded command;
   - first results next to hookgate in `docs/results/` and the README;
   - ADR-0004 (other systems run in their own environments, under the same contract).
+- Harness, cycle 3 (second part): three more systems, and every system measured again on one
+  commit.
+  - `--system dbos` measures DBOS 3.7.0 (`harness/apps/dbos`): a queued workflow per webhook,
+    the webhook id as the workflow id, and a worker that keeps its executor id when it is
+    restarted, so it recovers its own workflows;
+  - `--system absurd` measures Absurd 0.5.1 (`harness/apps/absurd`): its schema is downloaded
+    from the release and checked against a SHA-256, the webhook id is the idempotency key, and
+    claims expire after 8 s;
+  - `--system hatchet` measures Hatchet engine v0.124.3 with hatchet-sdk 2.0.3
+    (`harness/apps/hatchet`): the engine runs in Docker from the `hatchet-lite` image, with
+    PostgreSQL as its message queue; the workflow is registered before ingest takes traffic,
+    the idempotency key is made from the webhook id, and an attempt times out after 8 s;
+  - each system reports its own counts: workflows dispatched again (DBOS), runs and claims
+    expired (Absurd), attempts retried, timed out and reassigned (Hatchet);
+  - each run sends one warm-up webhook through the whole system and starts the workload once it
+    has arrived, so a worker's start-up time no longer counts as the first events' wait; how
+    long it took is kept as `warmup_seconds`;
+  - results for all five systems in `docs/results/` and the README.
 
 ### Changed
 
@@ -89,3 +107,8 @@ Notable changes to this project. The format follows
   reconnecting, and `complete` and `fail` recognise a result already accepted under the same
   lease token, so recording it twice (after a COMMIT whose confirmation was lost) changes
   nothing. Found by the same fault.
+- Harness: `drop-after-commit` cut connections only after an explicit COMMIT, so it never fired
+  against a client in autocommit mode (Absurd's). It now also cuts after a statement that
+  committed on its own.
+- Harness: stopping a worker's process group could raise `PermissionError` on macOS when the
+  group had already exited; it is now treated like a group that is gone.

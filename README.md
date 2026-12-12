@@ -10,10 +10,11 @@ It verifies each inbound webhook, stores it exactly once, and delivers it to eve
 destination with signed requests, retries with jittered backoff, and a dead-letter state you
 can replay from. The only infrastructure it needs is PostgreSQL.
 
-> **Status: cycle 2.** Ingest, the delivery worker and the `hookgate` command work end to end
+> **Status: cycle 3.** Ingest, the delivery worker and the `hookgate` command work end to end
 > against PostgreSQL, and a fault-injection harness measures them under five faults
-> ([results](#under-failure)). Running the same harness against other PostgreSQL-backed
-> systems is next; see the [roadmap](#roadmap).
+> ([results](#under-failure)), next to Procrastinate, DBOS, Absurd and Hatchet
+> ([results](#next-to-four-other-systems)). Throughput and latency against worker count are
+> next; see the [roadmap](#roadmap).
 
 ## How it works
 
@@ -116,7 +117,7 @@ injects one fault while deliveries are in flight:
 | `kill-worker` | The only worker gets SIGKILL; a replacement starts at once |
 | `pause-worker` | The worker gets SIGSTOP; a second worker starts; the first gets SIGCONT after its leases have expired |
 | `restart-postgres` | The PostgreSQL server is stopped (fast shutdown), stays down for 10 s, then starts again |
-| `drop-after-commit` | A proxy that reads the PostgreSQL wire protocol closes every open connection right after the server confirms its next COMMIT |
+| `drop-after-commit` | A proxy that reads the PostgreSQL wire protocol closes every open connection right after the server confirms its next commit: an explicit COMMIT, or a statement committed on its own in autocommit mode |
 | `partition` | A proxy between the worker and the receiver drops everything for 10 s, then lets new connections through |
 
 Results, 20 runs per fault and 200 webhooks per run, so 4,000 acknowledged events per fault:
@@ -169,79 +170,120 @@ What the numbers say:
 - **After a 10 s `partition`,** delivery resumes with the next retry, 4 to 5 s after the
   partition ends (full-jitter backoff).
 
-### Next to Procrastinate
+### Next to four other systems
 
 The same harness runs other systems built on PostgreSQL
-([ADR-0004](docs/adr/0004-other-systems-under-the-harness.md)). The first is [Procrastinate](https://github.com/procrastinate-org/procrastinate) 3.12.0, a
-Python task queue. Each system gets a small app written from its own documentation
-([`harness/apps/procrastinate`](harness/apps/procrastinate)), runs in its own virtual
-environment, and keeps hookgate's ingest contract: signature checked, webhook id stored once,
-2xx only after the commit. Workers run under a supervisor that restarts any worker that exits on
-its own, as systemd or Kubernetes would, and counts it. The sender keeps a fixed rate, so a
-fault lands at the same point of the workload for both systems.
+([ADR-0004](docs/adr/0004-other-systems-under-the-harness.md)):
+[Procrastinate](https://github.com/procrastinate-org/procrastinate), a Python task queue;
+[DBOS](https://github.com/dbos-inc/dbos-transact-py) and
+[Absurd](https://github.com/earendil-works/absurd), durable execution in a library; and
+[Hatchet](https://github.com/hatchet-dev/hatchet), a durable task engine run here with
+PostgreSQL as its only dependency. Each system gets a small app written from its own
+documentation ([`harness/apps/`](harness/apps)), runs in its own virtual environment, and
+keeps hookgate's ingest contract: signature checked, webhook id stored once, 2xx only after
+the commit, 503 when storage fails. Workers run under a supervisor that restarts any worker
+that exits on its own, as systemd or Kubernetes would, and counts it. The sender keeps a fixed
+rate, so a fault lands at the same point of the workload for every system.
 
 Results, 20 runs per fault, 200 webhooks per run sent at 50 a second, so 4,000 acknowledged
-events per fault and system:
+events per fault and system. **No system lost an acknowledged event**, under any fault, in
+600 runs.
 
-| Fault | System | Lost | Duplicate requests (total / most in a run) | Longest wait s (median / max) | Worker restarts |
+Duplicate requests (total / most in a run):
+
+| Fault | hookgate | Procrastinate | DBOS | Absurd | Hatchet |
 |---|---|---|---|---|---|
-| none | hookgate | 0 | 0 / 0 | 0.2 / 0.2 | 0 |
-| | Procrastinate | 0 | 0 / 0 | 0.2 / 0.3 | 0 |
-| `kill-worker` | hookgate | 0 | 88 / 6 | 0.2 / 8.2 | 0 |
-| | Procrastinate | 0 | 20 / 1 | 0.3 / 0.3 | 0 |
-| `pause-worker` | hookgate | 0 | 87 / 6 | 0.2 / 8.2 | 0 |
-| | Procrastinate | 0 | 20 / 1 | 0.3 / 0.3 | 0 |
-| `restart-postgres` | hookgate | 0 | 0 / 0 | 10.2 / 10.3 | 0 |
-| | Procrastinate | 0 | 0 / 0 | 4.8 / 16.0 | 20 |
-| `drop-after-commit` | hookgate | 0 | 0 / 0 | 0.2 / 0.2 | 0 |
-| | Procrastinate | 0 | 0 / 0 | 0.8 / 1.1 | 20 |
-| `partition` | hookgate | 0 | 22 / 2 | 14.2 / 14.5 | 0 |
-| | Procrastinate | 0 | 20 / 1 | 12.6 / 12.8 | 0 |
+| none | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| `kill-worker` | 79 / 5 | 20 / 1 | 88 / 6 | 46 / 5 | 20 / 1 |
+| `pause-worker` | 96 / 6 | 20 / 1 | 0 / 0 | 72 / 6 | 160 / 8 |
+| `restart-postgres` | 0 / 0 | 0 / 0 | 0 / 0 | 57 / 6 | 24 / 3 |
+| `drop-after-commit` | 0 / 0 | 0 / 0 | 0 / 0 | 80 / 5 | 2 / 1 |
+| `partition` | 20 / 1 | 20 / 1 | 23 / 2 | 21 / 2 | 20 / 1 |
 
-*Longest wait*: the longest any acknowledged event waited between its acknowledgement and its
-first arrival. *Worker restarts*: workers that exited on their own and were started again by
-the supervisor; a worker killed by the fault is not counted.
+Longest wait, seconds (median / max over the 20 runs):
 
-Run on 2026-12-12 (UTC) with `python -m harness --system procrastinate --runs 20 --events 200
---seed 1` (31 minutes) and the same with `--system hookgate` (28 minutes), both with
-`--postgres-container` and an output folder, on the machine above. The harness and hookgate were
-at `e8ba8a7`; Procrastinate 3.12.0 with psycopg 3.3.10; PostgreSQL 17.12. Settings: hookgate's
-lease 8 s; for Procrastinate, a job counts as stalled after 8 s without its worker's heartbeat
-(default 30 s), the heartbeat every 2 s, and a periodic task retries stalled jobs every second.
-Both: connect timeout 1 s, read timeout 2 s, 8 jobs at once per worker, 12 attempts. The pause
-lasts the time each system may take to notice a silent worker, plus 2 s: 10 s for hookgate, 13 s
-for Procrastinate. Summaries and raw timelines are in
-[docs/results/2026-12-12-cycle-3-procrastinate](docs/results/2026-12-12-cycle-3-procrastinate).
+| Fault | hookgate | Procrastinate | DBOS | Absurd | Hatchet |
+|---|---|---|---|---|---|
+| none | 0.1 / 0.1 | 0.0 / 0.1 | 0.2 / 0.2 | 0.1 / 0.2 | 0.0 / 0.1 |
+| `kill-worker` | 0.2 / 8.2 | 0.3 / 0.3 | 0.7 / 0.8 | 9.1 / 9.2 | 0.9 / 11.0 |
+| `pause-worker` | 0.2 / 8.2 | 0.3 / 0.3 | 10.1 / 10.1 | 9.2 / 9.3 | 11.2 / 12.0 |
+| `restart-postgres` | 10.2 / 10.3 | 4.7 / 6.3 | 15.2 / 19.7 | 10.2 / 10.3 | 8.9 / 9.6 |
+| `drop-after-commit` | 0.1 / 0.2 | 0.9 / 1.2 | 0.7 / 1.0 | 0.8 / 0.9 | 0.0 / 10.9 |
+| `partition` | 14.0 / 14.5 | 12.5 / 12.9 | 13.2 / 13.2 | 10.5 / 10.6 | 14.3 / 14.9 |
+
+*Duplicate requests*: requests beyond the first for the same event. *Longest wait*: the
+longest any acknowledged event waited between its acknowledgement and its first arrival.
+Workers that exited on their own and were started again by the supervisor: Procrastinate 20 in
+`restart-postgres` and 20 in `drop-after-commit`, Absurd 260 and 20, the others none. A worker
+killed by the fault is not counted.
+
+Run on 2026-12-12 (UTC) with `python -m harness --system <system> --postgres-container <id>
+--runs 20 --events 200 --seed 1 --out <folder>`, one system after another, 2 h 39 min in all
+(hookgate 28 min, Procrastinate 32, DBOS 30, Absurd 27, Hatchet 42), on the machine above. The
+harness was at `f2c1321` for every system, with no local changes. Versions: Procrastinate
+3.12.0; DBOS 3.7.0; Absurd 0.5.1 (SDK and schema); Hatchet engine v0.124.3 (the `hatchet-lite`
+image, in Docker) with hatchet-sdk 2.0.3; psycopg 3.3.10; PostgreSQL 17.12. Every system's
+timeout for giving up on a silent worker is set as close to 8 s as it allows; the defaults are
+in brackets:
+
+- hookgate: lease 8 s (60 s).
+- Procrastinate: a job counts as stalled after 8 s without its worker's heartbeat (30 s), the
+  heartbeat every 2 s (10 s), and a periodic task retries stalled jobs every second (none).
+- DBOS: no setting; a worker's workflows are recovered when a worker starts with the same
+  executor id, which the supervisor and the `kill-worker` replacement do.
+- Absurd: claim timeout 8 s (120 s), first retry after 1 s.
+- Hatchet: execution timeout 8 s (60 s), first retry after 2 s, 11 retries; the engine
+  reassigns a silent worker's tasks after a fixed 30 s, which cannot be set.
+
+All: connect timeout 1 s, read timeout 2 s, 8 jobs at once per worker, 12 attempts. The pause
+lasts the time each system may take to notice a silent worker, plus 2 s: 10 s for hookgate,
+11 s for Absurd, 13 s for Procrastinate and Hatchet; DBOS, which does not take work from a
+silent worker, gets hookgate's 10 s. DBOS, Absurd and Hatchet hand back the existing run when
+the same webhook id comes again, and the Python SDKs of DBOS and Absurd do not say whether it
+was a repeat, so these three ingests answer 202 to both; hookgate and Procrastinate answer 200
+to the repeat. Summaries, settings and the raw timeline of every run
+are in [docs/results/2026-12-12-cycle-3-five-systems](docs/results/2026-12-12-cycle-3-five-systems).
 
 What the numbers say:
 
-- **Neither system lost an acknowledged event**, in 240 runs.
-- **Duplicates follow what is in flight when the fault hits.** hookgate's worker polls every
-  0.1 s and sends what is due in one batch, and a kill or pause cost 1 to 6 duplicates a run.
-  Procrastinate starts each job when PostgreSQL notifies it; at 50 a second it had one job in
-  flight, and each kill or pause cost exactly one. Both resend whatever the receiver got but
-  the worker could not record.
-- **hookgate's batches also wait out a lease.** In 3 of 20 `kill-worker` runs and 7 of 20
-  `pause-worker` runs, hookgate's worker had claimed deliveries it had not sent yet, and they
-  waited for the 8 s lease. Procrastinate claims a job only when it starts it: no event waited
-  more than 0.3 s.
-- **A paused hookgate worker still sends late copies.** After SIGCONT it sent 16 requests in 7
-  of 20 runs for deliveries already made; fencing refused its 87 late results.
-  Procrastinate's paused worker sent nothing late: its one job had already been answered.
-- **Procrastinate's worker exits when it loses the database,** once in each `restart-postgres`
-  and `drop-after-commit` run, and the supervisor started it again
-  ([procrastinate#1523](https://github.com/procrastinate-org/procrastinate/issues/1523)). Run
-  without something that restarts it, delivery stops.
-- **After PostgreSQL came back, Procrastinate's first delivery came 4.4 to 6.4 s later (median
-  5.0), hookgate's 0.0 to 1.1 s later.** Procrastinate's worker waits to record its jobs
-  before it exits, and its connection pool retries after 1, 2, 4 and 8 s. The worker log is
-  consistent with that: four connections, each failing once while the server shut down and
-  three times while it was down. hookgate's longest wait is longer here (10.2 s): it polls, so
-  an event committed as the server was stopping waited out the outage. That happened to
-  Procrastinate in one run, its 16.0 s.
+- **How a system notices a dead worker sets the wait.** Procrastinate claims a job only when it
+  starts it, had one job in flight at 50 a second, and no event waited more than 0.3 s after a
+  kill or a pause. hookgate, Absurd and Hatchet's paused worker hold claimed work until a
+  timeout: an event waited 8 to 12 s in 4 of 20 `kill-worker` runs for hookgate and 11 for
+  Absurd, and in 8 of 20 `pause-worker` runs for hookgate, 11 for Absurd and all 20 for
+  Hatchet. A killed Hatchet worker's tasks were reassigned (99 attempts) and waited for the
+  timeout in 1 run of 20.
+- **DBOS does not take work from a worker that is alive but silent.** A paused worker's
+  workflows waited for it: 15 of 20 `pause-worker` runs had an event wait the whole 10 s pause,
+  with no duplicates. A killed worker's replacement starts with the same executor id and
+  recovers its workflows at once (0.8 s at most), at the cost of the most duplicates, 88.
+- **A paused worker sends late copies after it resumes.** hookgate's sent 12 in 8 of 20 runs,
+  and fencing refused its 96 late results. Hatchet's sent 140, 7 in every run, for tasks that
+  had already timed out and run again on the other worker. Procrastinate's had nothing left to
+  send, and DBOS's was the only one running its workflows.
+- **Two workers exit when they lose the database.** Procrastinate's, once in each
+  `restart-postgres` and `drop-after-commit` run
+  ([procrastinate#1523](https://github.com/procrastinate-org/procrastinate/issues/1523)).
+  Absurd's exits on the first database error, and while the server is down each restart fails
+  too: 13 restarts in each `restart-postgres` run, once in each `drop-after-commit` run. The
+  tasks it held ran again once their claims expired (57 and 103 claims), and those it had
+  already sent are Absurd's 57 and 80 duplicates under these faults. Run without something that restarts them, delivery stops.
+- **DBOS was the slowest back after PostgreSQL restarted:** an event waited up to 19.7 s for an
+  outage of 10.2 s. hookgate and Absurd poll, so an event committed as the server was stopping
+  waited out the outage (10.2 s).
+- **Hatchet keeps more connections, so `drop-after-commit` cut more of them** (22 to 40 a run,
+  against 6 to 11 for the others). In 8 of 20 runs an event did not arrive until its task had
+  timed out and run again, 8.6 to 10.9 s after its acknowledgement.
+- **Hatchet must know a workflow before it is triggered.** While the adapter was being written,
+  triggers sent before any worker had registered the workflow got a run id back, and no run was
+  ever created. The adapter registers the workflow before ingest takes traffic
+  ([`register.py`](harness/apps/hatchet/register.py)). To be reported upstream with a minimal
+  reproduction.
 - **Recovering a dead worker's jobs is left to the user in Procrastinate.** Its documentation
   gives the periodic task to write; without it, the killed worker's job would stay in `doing`.
 
+The earlier two-system results, hookgate and Procrastinate at `e8ba8a7`, are in
+[docs/results/2026-12-12-cycle-3-procrastinate](docs/results/2026-12-12-cycle-3-procrastinate).
 The table under "Under failure" above was measured before the sender kept a fixed rate; to send
 that workload again, add `--rate 0`.
 
@@ -251,12 +293,14 @@ kept for testing:
 ```bash
 docker compose up -d --wait
 export HOOKGATE_HARNESS_DATABASE_URL=postgresql://hookgate:hookgate@127.0.0.1:54329/hookgate_test
-.venv/bin/python -m harness --postgres-container "$(docker compose ps -q postgres)" --runs 20
-.venv/bin/python -m harness --system procrastinate --postgres-container "$(docker compose ps -q postgres)" --runs 20
+for system in hookgate procrastinate dbos absurd hatchet; do
+  .venv/bin/python -m harness --system "$system" --postgres-container "$(docker compose ps -q postgres)" --runs 20
+done
 ```
 
-The first run with `--system procrastinate` builds its environment in
-`harness/apps/procrastinate/.venv`; `--prepare` builds it without running anything.
+The first run of each system builds its environment in `harness/apps/<system>/.venv`;
+`--prepare` builds it without running anything. Hatchet also starts its engine in Docker, from
+the `hatchet-lite` image.
 
 ## Run the tests
 
@@ -273,9 +317,9 @@ status codes and delays.
 Without `HOOKGATE_TEST_DATABASE_URL` they are skipped and only the pure-logic tests run.
 The harness tests start real hookgate processes and inject each fault once. The one that
 stops and starts PostgreSQL runs only when told which container to use:
-`HOOKGATE_TEST_POSTGRES_CONTAINER="$(docker compose ps -q postgres)"`. The Procrastinate
-tests run once its environment exists:
-`.venv/bin/python -m harness --system procrastinate --prepare`.
+`HOOKGATE_TEST_POSTGRES_CONTAINER="$(docker compose ps -q postgres)"`. The tests of each other
+system run once its environment exists, for example
+`.venv/bin/python -m harness --system procrastinate --prepare`; Hatchet's also need Docker.
 
 ## Roadmap
 
