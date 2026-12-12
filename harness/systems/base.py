@@ -72,7 +72,8 @@ def repo_version() -> str:
 def signal_group(proc: Process, sig: signal.Signals) -> None:
     """Send ``sig`` to the process and everything in its process group."""
     if proc.poll() is None:
-        with contextlib.suppress(ProcessLookupError):
+        # EPERM: macOS's answer when the group is left with only an exited, unreaped leader.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, sig)
 
 
