@@ -35,6 +35,7 @@ jobs:
         run: |
           python -m harness --system procrastinate --prepare
           python -m harness --system dbos --prepare
+          python -m harness --system absurd --prepare
       - name: Name the PostgreSQL container, for the test that stops and starts it
         run: echo "HOOKGATE_TEST_POSTGRES_CONTAINER=$(docker ps -q --filter ancestor=postgres:17)" >> "$GITHUB_ENV"
       - run: pytest -v

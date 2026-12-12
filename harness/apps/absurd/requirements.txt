@@ -1,0 +1,6 @@
+# Absurd under the harness. Pinned: the report states these versions. Absurd's schema is not
+# in this package; the adapter fetches the SQL of the same release (harness/systems/absurd.py).
+absurd-sdk==0.5.1
+psycopg[binary]==3.3.10
+httpx==0.29.0
+waitress==3.0.2
