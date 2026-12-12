@@ -170,7 +170,7 @@ class Worker:
                 # deliveries whose results this worker holds are due again, and claiming first
                 # would send them a second time.
                 for future in [f for f in in_flight if f.done()]:
-                    self._record(conn, in_flight.pop(future), future.result())
+                    self._record_finished(conn, in_flight, future)
                 if not stop.is_set():
                     if time.monotonic() >= next_reap:
                         if reaped := store.reap_exhausted(conn):
@@ -195,15 +195,32 @@ class Worker:
                     continue
                 wait(in_flight, timeout=cfg.poll_interval, return_when=FIRST_COMPLETED)
             except psycopg.Error:
-                # A result that could not be recorded is sent again once its lease expires:
-                # at-least-once, never lost. The same holds for results still in flight when a
-                # stopping worker gives up on an unreachable database.
+                # Results not yet recorded stay in memory and are recorded after reconnecting.
+                # Results still in flight when a stopping worker gives up on an unreachable
+                # database are sent again once their leases expire: at-least-once, never lost.
                 log.exception("database error; reconnecting")
                 if conn is not None:
                     conn.close()
                 conn = None
                 if stop.wait(cfg.poll_interval):
                     return
+
+    def _record_finished(
+        self, conn: Conn, in_flight: dict[Future[Outcome], store.Claim], future: Future[Outcome]
+    ) -> None:
+        """Record a finished request, then forget it. If the connection fails, the result is
+        kept and recorded again after reconnecting; that is safe because the store recognises
+        a result already accepted under the same lease token. Any other database error drops
+        the result, so one bad result cannot wedge the worker; its delivery is sent again once
+        its lease expires."""
+        try:
+            self._record(conn, in_flight[future], future.result())
+        except psycopg.OperationalError:
+            raise
+        except psycopg.Error:
+            del in_flight[future]
+            raise
+        del in_flight[future]
 
     def _record(self, conn: Conn, c: store.Claim, outcome: Outcome) -> None:
         where = f"delivery {c.delivery_id} (event {c.event_id}, attempt {c.attempt})"
@@ -225,5 +242,7 @@ class Worker:
             log.info("%s failed (%s); retry in %.0fs", where, error, retry_in or 0)
         elif result == "dead":
             log.warning("%s failed (%s); dead-lettered", where, error)
+        elif result == "already_recorded":
+            log.info("%s failed (%s); already recorded before the connection broke", where, error)
         else:
             log.warning("%s failed (%s), but the lease was lost; result fenced out", where, error)

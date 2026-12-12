@@ -20,6 +20,9 @@ Guarantees, and how each one is enforced:
 * **A worker that lost its lease cannot overwrite the result.** Each claim issues a new
   ``lease_token``; ``complete`` and ``fail`` only update the row if the token still matches
   (a fencing token). The decision rests on the token, not on clocks.
+* **Recording a result twice is harmless.** A worker whose connection broke right after the
+  COMMIT cannot know the result was stored, so it records it again. ``complete`` and ``fail``
+  recognise a result already accepted under the same lease token and change nothing.
 
 All times come from the database clock (``now()``), so workers with skewed clocks still agree
 on when a lease expires.
@@ -33,7 +36,7 @@ from uuid import UUID
 
 from hookgate.db import Conn
 
-FailOutcome = Literal["retry_scheduled", "dead", "fenced"]
+FailOutcome = Literal["retry_scheduled", "dead", "fenced", "already_recorded"]
 
 
 @dataclass(frozen=True)
@@ -176,11 +179,22 @@ def _log_attempt(
     )
 
 
+def _already_recorded(conn: Conn, c: Claim) -> bool:
+    """True if a result of this claim was accepted before. Tokens are unique per claim."""
+    row = conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM delivery_attempts"
+        " WHERE delivery_id = %s AND lease_token = %s AND accepted) AS recorded",
+        (c.delivery_id, c.lease_token),
+    ).fetchone()
+    return bool(row and row["recorded"])
+
+
 def complete(conn: Conn, c: Claim, *, status_code: int) -> bool:
     """Mark the delivery done. Returns False if this worker no longer owns it.
 
     An expired lease alone does not reject the result: if nobody has claimed the row since,
-    the token still matches, and accepting avoids sending the event a second time.
+    the token still matches, and accepting avoids sending the event a second time. Calling it
+    again for a result already accepted returns True and changes nothing.
     """
     with conn.transaction():
         row = conn.execute(
@@ -192,6 +206,8 @@ def complete(conn: Conn, c: Claim, *, status_code: int) -> bool:
             (c.delivery_id, c.lease_token),
         ).fetchone()
         accepted = row is not None
+        if not accepted and _already_recorded(conn, c):
+            return True
         _log_attempt(conn, c, status_code=status_code, error=None, accepted=accepted)
     return accepted
 
@@ -225,6 +241,8 @@ def fail(
 ) -> FailOutcome:
     """Record a failed attempt. ``retry_in=None`` gives up now (a non-retryable response);
     otherwise the delivery is retried after ``retry_in`` seconds unless it is out of attempts.
+    Calling it again for a result already accepted returns ``"already_recorded"`` and changes
+    nothing.
     """
     if retry_in is not None and retry_in < 0:
         raise ValueError("retry_in must be >= 0")
@@ -240,6 +258,8 @@ def fail(
             },
         ).fetchone()
         accepted = row is not None
+        if not accepted and _already_recorded(conn, c):
+            return "already_recorded"
         _log_attempt(conn, c, status_code=status_code, error=error[:2000], accepted=accepted)
     if row is None:
         return "fenced"

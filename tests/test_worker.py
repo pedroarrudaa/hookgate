@@ -298,6 +298,44 @@ def test_a_result_held_through_a_database_outage_is_recorded_not_sent_again(
     assert [r["accepted"] for r in rows] == [True]
 
 
+def test_a_result_whose_recording_fails_is_kept_and_recorded_after_reconnecting(
+    connect: Callable[[], db.Conn], conn: db.Conn, receiver: Receiver
+) -> None:
+    # Found by the harness (restart-postgres): the server shut down while the worker was
+    # recording a result. The worker dropped the result, and the delivery was sent again.
+    setup(conn, receiver.url)
+    receiver.delay = 0.5
+    down = threading.Event()
+
+    def flaky_connect() -> db.Conn:
+        if down.is_set():
+            raise psycopg.OperationalError("the database is down")
+        return connect()
+
+    # One request at a time, so the worker uses its connection next to record the answer.
+    one_at_a_time = WorkerConfig(
+        concurrency=1, lease_seconds=10, connect_timeout=0.5, read_timeout=1.0, poll_interval=0.02
+    )
+    stop = threading.Event()
+    t = threading.Thread(target=Worker(flaky_connect, one_at_a_time).run, args=(stop,))
+    t.start()
+    _wait_for(lambda: len(receiver.requests) == 1)
+    down.set()
+    conn.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+        " WHERE datname = current_database() AND pid <> pg_backend_pid()"
+    )
+    time.sleep(1.0)  # the answer arrives; recording it fails; reconnecting fails
+    force_lease_expiry(conn, delivery(conn)["id"])  # the outage outlasts the lease
+    down.clear()
+    _wait_for(lambda: delivery(conn)["state"] == "delivered")
+    stop.set()
+    t.join(timeout=5)
+    assert len(receiver.requests) == 1
+    rows = conn.execute("SELECT accepted FROM delivery_attempts").fetchall()
+    assert [r["accepted"] for r in rows] == [True]
+
+
 def test_lease_must_outlast_a_request() -> None:
     with pytest.raises(ValueError, match="lease_seconds must be at least 30"):
         WorkerConfig(lease_seconds=29, connect_timeout=5, read_timeout=20)

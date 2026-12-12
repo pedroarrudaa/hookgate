@@ -117,6 +117,34 @@ def test_complete_marks_delivered(conn: db.Conn) -> None:
     assert states(conn) == {"delivered": 1}
 
 
+def attempts(conn: db.Conn) -> list[bool]:
+    return [r["accepted"] for r in conn.execute("SELECT accepted FROM delivery_attempts")]
+
+
+def test_recording_a_delivered_result_twice_changes_nothing(conn: db.Conn) -> None:
+    # The worker's connection broke right after the COMMIT: it cannot know the result was
+    # stored, so it records it again after reconnecting.
+    setup_source(conn)
+    ingest(conn, "evt_1")
+    (c,) = store.claim(conn)
+    assert store.complete(conn, c, status_code=200)
+    assert store.complete(conn, c, status_code=200)
+    assert states(conn) == {"delivered": 1}
+    assert attempts(conn) == [True]
+
+
+def test_recording_a_failure_twice_changes_nothing(conn: db.Conn) -> None:
+    setup_source(conn)
+    ingest(conn, "evt_1")
+    (c,) = store.claim(conn)
+    assert store.fail(conn, c, error="HTTP 503", retry_in=0) == "retry_scheduled"
+    (again,) = store.claim(conn)
+    assert store.fail(conn, c, error="HTTP 503", retry_in=0) == "already_recorded"
+    assert attempts(conn) == [True]
+    # The second call did not release the new owner's lease.
+    assert store.complete(conn, again, status_code=200)
+
+
 def test_a_worker_that_lost_its_lease_is_fenced_out(conn: db.Conn) -> None:
     setup_source(conn)
     ingest(conn, "evt_1")
