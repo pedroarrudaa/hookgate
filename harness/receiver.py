@@ -8,6 +8,9 @@ an effect at a real receiver, which would reject it; it is counted apart, as cut
 The receiver can also *hold* requests: from the ``hold_at``-th request on, it records each one
 and then waits before answering, until the harness calls ``release``. That keeps requests in
 flight at a known moment, which is when the harness injects its fault.
+
+A warm-up webhook (its id starts with ``warmup-``) is recorded apart and never held: it only
+shows that the system is ready before the measured workload starts.
 """
 
 from __future__ import annotations
@@ -18,6 +21,8 @@ import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+WARMUP_PREFIX = "warmup-"
 
 
 def url_for(address: tuple[str, int]) -> str:
@@ -33,6 +38,7 @@ class Reception:
 class CountingReceiver:
     def __init__(self, *, hold_at: int | None = None, hold_timeout: float = 120.0) -> None:
         self.receptions: list[Reception] = []
+        self.warmups: list[Reception] = []
         self.cut_off = 0
         self.triggered = threading.Event()
         self._release = threading.Event()
@@ -88,6 +94,15 @@ class CountingReceiver:
         self._server.shutdown()
         self._server.server_close()
 
+    def wait_for_warmup(self, event: str, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                if any(r.event == event for r in self.warmups):
+                    return True
+            time.sleep(0.01)
+        return False
+
     def snapshot(self) -> list[Reception]:
         with self._lock:
             return list(self.receptions)
@@ -102,6 +117,9 @@ class CountingReceiver:
         except (ValueError, KeyError, TypeError):
             event = "?"
         with self._lock:
+            if event.startswith(WARMUP_PREFIX):
+                self.warmups.append(Reception(event, time.monotonic()))
+                return
             self.receptions.append(Reception(event, time.monotonic()))
             count = len(self.receptions)
         if self._hold_at is not None and count >= self._hold_at:

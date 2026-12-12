@@ -26,6 +26,10 @@ on the receiver holds requests until the fault is in place.
 
 Workers run under a supervisor (``harness.supervisor``) that restarts any worker that exits on
 its own; those restarts are counted in the result.
+
+Before the workload, one warm-up webhook goes through the whole system, and the workload starts
+once it has arrived. Systems take different times to start a worker; without the warm-up, that
+time would count as the first events' wait.
 """
 
 from __future__ import annotations
@@ -41,7 +45,7 @@ from pathlib import Path
 
 from harness.metrics import Measures, measure
 from harness.proxies import PostgresProxy, TcpProxy
-from harness.receiver import CountingReceiver, url_for
+from harness.receiver import WARMUP_PREFIX, CountingReceiver, url_for
 from harness.supervisor import Supervisor
 from harness.systems import System
 from harness.systems.base import signal_group
@@ -62,6 +66,7 @@ SEND_RATE = 50.0  # webhooks a second: 200 take 4 s, well within every system me
 QUIET_SECONDS = 2.0  # the receiver must be this quiet, and the system idle, to end a run
 OBSERVE_LIMIT_SECONDS = 180.0  # after the fault; whatever has not arrived by then is stuck
 WORKER = "worker-1"
+WARMUP_LIMIT_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -83,6 +88,7 @@ class RunResult:
     fault_at_seconds: float | None = None
     requests_cut_off: int = 0  # cut off mid-body by the fault; not counted as received
     worker_restarts: int = 0  # workers that exited on their own and were started again
+    warmup_seconds: float | None = None  # the warm-up webhook, from sending to arrival
     acks: tuple[tuple[str, int | None, float], ...] = ()
     receptions: tuple[tuple[str, float], ...] = ()
 
@@ -126,7 +132,13 @@ def run(
             database=database.address if database else None,
         )
         supervisor = Supervisor(system)
+        warming = time.monotonic()
         supervisor.start(WORKER)
+        warmup = f"{WARMUP_PREFIX}s{seed}"
+        send_events(system.ingest_url, system.source_secret, [warmup])
+        if not receiver.wait_for_warmup(warmup, WARMUP_LIMIT_SECONDS):
+            raise RuntimeError(f"the warm-up webhook did not arrive in {WARMUP_LIMIT_SECONDS}s")
+        warmup_seconds = time.monotonic() - warming
         sender = threading.Thread(
             target=lambda: acks.extend(
                 send_events(system.ingest_url, system.source_secret, ids, rate=rate)
@@ -179,6 +191,7 @@ def run(
             fault_at_seconds=None if fault_at is None else _ms(fault_at - started),
             requests_cut_off=receiver.cut_off,
             worker_restarts=supervisor.unexpected_exits,
+            warmup_seconds=_ms(warmup_seconds),
             acks=tuple((a.event, a.status, _ms(a.at - started)) for a in acks),
             receptions=tuple((r.event, _ms(r.at - started)) for r in receptions),
         )

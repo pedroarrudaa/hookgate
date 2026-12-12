@@ -111,6 +111,17 @@ def test_receiver_records_before_answering_and_holds_from_the_nth_request() -> N
         receiver.close()
 
 
+def test_receiver_keeps_the_warmup_apart_and_never_holds_it() -> None:
+    receiver = CountingReceiver(hold_at=1).start()
+    try:
+        assert _post(receiver.url, "warmup-s1") == 200  # answered at once, though hold_at=1
+        assert receiver.wait_for_warmup("warmup-s1", 1)
+        assert receiver.snapshot() == []
+        assert not receiver.triggered.is_set()
+    finally:
+        receiver.close()
+
+
 def test_receiver_does_not_count_a_request_cut_off_mid_body() -> None:
     receiver = CountingReceiver().start()
     try:
