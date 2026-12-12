@@ -197,7 +197,7 @@ def summary(env: dict[str, Any], results: Sequence[RunResult]) -> str:
         cut = [r.commits_cut for r in runs if r.commits_cut is not None]
         if cut:
             notes.append(
-                f"{fault}: {sum(cut)} connections were cut right after a COMMIT"
+                f"{fault}: {sum(cut)} connections were cut right after a commit"
                 f" ({min(cut)} to {max(cut)} a run)."
             )
     if notes:

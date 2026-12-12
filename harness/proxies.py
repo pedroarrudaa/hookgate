@@ -6,8 +6,10 @@
   reached the receiver before the partition still happened; only its answer is lost.
 * ``PostgresProxy`` sits between a system's processes and PostgreSQL and reads the server's
   side of the wire protocol. Once ``arm()``-ed, every connection open at that moment is closed
-  right after the server confirms its next ``COMMIT``, before the confirmation is passed on:
-  the transaction is durable, and the client cannot know it.
+  right after the server confirms its next commit, before the confirmation is passed on: the
+  transaction is durable, and the client cannot know it. A commit is either an explicit
+  ``COMMIT`` or, for a client in autocommit mode, a statement PostgreSQL ran in a transaction of
+  its own: the server has committed it once it reports itself idle again without an error.
 
 Both listen on 127.0.0.1 on a free port and forward to one upstream address.
 """
@@ -21,6 +23,8 @@ import threading
 
 SSL_REQUEST = 80877103
 GSSENC_REQUEST = 80877104
+# Statements that open or abandon a transaction rather than commit one.
+NOT_COMMITS = (b"BEGIN\x00", b"START TRANSACTION\x00", b"ROLLBACK\x00")
 
 
 def _shut(*socks: socket.socket) -> None:
@@ -117,7 +121,7 @@ class TcpProxy(_Proxy):
 
 class PostgresProxy(_Proxy):
     def __init__(self, upstream: tuple[str, int]) -> None:
-        self._armed: set[socket.socket] = set()  # client sockets to cut at their next COMMIT
+        self._armed: set[socket.socket] = set()  # client sockets to cut at their next commit
         self.commits_cut = 0
         super().__init__(upstream)
 
@@ -150,23 +154,52 @@ class PostgresProxy(_Proxy):
 
     def _server_side(self, pair: tuple[socket.socket, socket.socket]) -> None:
         client, server = pair
+        status = b"I"  # the transaction status in the server's last ReadyForQuery
+        # An armed connection's statement that may have committed on its own: its end is held
+        # back until ReadyForQuery tells whether it committed.
+        held: list[bytes] = []
         try:
             while True:
                 head = _recv_exactly(server, 5)
                 kind, length = head[:1], struct.unpack("!I", head[1:])[0]
-                body = _recv_exactly(server, length - 4)
+                message = head + _recv_exactly(server, length - 4)
+                body = message[5:]
+                if held:
+                    held.append(message)
+                    if kind == b"Z":
+                        status = body[:1]
+                        if status == b"I" and self._take(client):
+                            break
+                    if kind in (b"E", b"Z"):  # failed, or still inside a transaction
+                        client.sendall(b"".join(held))
+                        held = []
+                    continue
                 if kind == b"C" and body == b"COMMIT\x00":
-                    with self._lock:
-                        cut = client in self._armed
-                        self._armed.discard(client)
-                        if cut:
-                            self.commits_cut += 1
-                    if cut:
+                    if self._take(client):
                         break
-                client.sendall(head + body)
+                elif kind == b"C" and status == b"I" and body not in NOT_COMMITS:
+                    if self._armed_now(client):
+                        held.append(message)
+                        continue
+                elif kind == b"Z":
+                    status = body[:1]
+                client.sendall(message)
         except OSError:
             pass
         self._forget(pair)
+
+    def _armed_now(self, client: socket.socket) -> bool:
+        with self._lock:
+            return client in self._armed
+
+    def _take(self, client: socket.socket) -> bool:
+        """Whether to cut this connection now; each armed connection is cut once."""
+        with self._lock:
+            cut = client in self._armed
+            self._armed.discard(client)
+            if cut:
+                self.commits_cut += 1
+        return cut
 
 
 def _recv_exactly(sock: socket.socket, n: int) -> bytes:

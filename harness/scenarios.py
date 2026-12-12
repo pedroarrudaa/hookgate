@@ -14,8 +14,9 @@ Faults:
   database is down, keep it down for a while (longer than a lease by default), then start it
   again. Needs the server's Docker container.
 * ``drop-after-commit``: every connection the system has open to PostgreSQL is cut right after
-  the server confirms its next COMMIT, before the confirmation reaches the system. The work is
-  stored; the system cannot know it.
+  the server confirms its next commit, before the confirmation reaches the system: an explicit
+  COMMIT, or a statement that PostgreSQL committed on its own because the client is in
+  autocommit mode. The work is stored; the system cannot know it.
 * ``partition``: the network between the workers and the receiver drops everything in both
   directions for a while. Requests already received are answered into the void; the
   connections that lived through it are reset when it heals.
@@ -81,7 +82,7 @@ class RunResult:
     missing_by_system_state: dict[str, int] = field(default_factory=dict)
     evidence: dict[str, int] = field(default_factory=dict)
     fault_seconds: float | None = None  # how long the fault lasted, where it lasts
-    commits_cut: int | None = None  # drop-after-commit: connections cut after a COMMIT
+    commits_cut: int | None = None  # drop-after-commit: connections cut after a commit
     # The raw timeline, in seconds since the first webhook was sent, so every measure above can
     # be recomputed and every duplicate traced: (event, last status or None, at) per event sent
     # to ingest, (event, at) per request that reached the receiver.

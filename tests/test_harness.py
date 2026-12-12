@@ -281,6 +281,24 @@ def test_postgres_proxy_cuts_a_connection_right_after_its_commit(
     assert proxy.commits_cut == 1
 
 
+def test_postgres_proxy_cuts_after_a_statement_that_commits_on_its_own(
+    proxied: tuple[PostgresProxy, str], conn: db.Conn
+) -> None:
+    proxy, url = proxied
+    conn.execute("CREATE TABLE probe (n int)")
+    with psycopg.connect(url, autocommit=True) as through:
+        through.execute("SELECT 1")
+        proxy.arm()
+        # A statement that fails commits nothing: the connection is left alone.
+        with pytest.raises(psycopg.errors.UndefinedTable):
+            through.execute("INSERT INTO missing VALUES (1)")
+        with pytest.raises(psycopg.OperationalError):
+            through.execute("INSERT INTO probe VALUES (1)")
+    row = conn.execute("SELECT count(*) AS n FROM probe").fetchone()
+    assert row is not None and row["n"] == 1
+    assert proxy.commits_cut == 1
+
+
 def test_restart_postgres_without_a_container_is_a_usage_error() -> None:
     with pytest.raises(SystemExit) as exc:
         harness_main(["--database-url", "postgresql://unused", "--fault", "restart-postgres"])
