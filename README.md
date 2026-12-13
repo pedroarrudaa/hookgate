@@ -13,8 +13,9 @@ can replay from. The only infrastructure it needs is PostgreSQL.
 > **Status: cycle 3.** Ingest, the delivery worker and the `hookgate` command work end to end
 > against PostgreSQL, and a fault-injection harness measures them under five faults
 > ([results](#under-failure)), next to Procrastinate, DBOS, Absurd and Hatchet
-> ([results](#next-to-four-other-systems)). Throughput and latency against worker count are
-> next; see the [roadmap](#roadmap).
+> ([results](#next-to-four-other-systems)), and their throughput by worker count
+> ([results](#throughput-by-worker-count)). Latency at a fixed rate is next; see the
+> [roadmap](#roadmap).
 
 ## How it works
 
@@ -242,7 +243,9 @@ silent worker, gets hookgate's 10 s. DBOS, Absurd and Hatchet hand back the exis
 the same webhook id comes again, and the Python SDKs of DBOS and Absurd do not say whether it
 was a repeat, so these three ingests answer 202 to both; hookgate and Procrastinate answer 200
 to the repeat. Summaries, settings and the raw timeline of every run
-are in [docs/results/2026-12-12-cycle-3-five-systems](docs/results/2026-12-12-cycle-3-five-systems).
+are in [docs/results/2026-12-12-cycle-3-five-systems](docs/results/2026-12-12-cycle-3-five-systems). In these runs
+every app but hookgate's made a new HTTP client for each delivery; they now reuse one per
+worker, as hookgate does ([throughput](#throughput-by-worker-count)).
 
 What the numbers say:
 
@@ -301,6 +304,75 @@ done
 The first run of each system builds its environment in `harness/apps/<system>/.venv`;
 `--prepare` builds it without running anything. Hatchet also starts its engine in Docker, from
 the `hatchet-lite` image.
+
+### Throughput by worker count
+
+How fast each system delivers when work is waiting
+([ADR-0005](docs/adr/0005-throughput-by-worker-count.md)). With no worker running, ingest
+accepts 5,000 webhooks. Then 1, 2, 4 or 8 workers start at once, each running up to 8
+deliveries at a time, and the receiver records when each event first arrives. Throughput is
+read between the 10th and the 90th percentile of first arrivals, which leaves out the workers'
+start-up. Each point is 5 drains, each on a fresh database (and, for Hatchet, a fresh engine).
+The receiver keeps connections open, as most real receivers do, and every app reuses one HTTP
+client per worker.
+
+Deliveries a second, median of 5 drains (lowest–highest):
+
+| Workers | Harness alone | hookgate | Procrastinate | DBOS | Absurd | Hatchet |
+|---|---|---|---|---|---|---|
+| 1 | 2,803 | 767 (759–795) | 469 (373–482) | 60 (59–60) | 315 (299–349) | 230 (226–233) |
+| 2 | 4,924 | 1,135 (1,062–1,187) | 680 (618–763) | 128 (127–128) | 676 (671–682) | 299 (288–304) |
+| 4 | 8,218 | 1,589 (1,458–1,773) | 1,033 (999–1,229) | 263 (262–267) | 969 (952–1,137) | 381 (368–395) |
+| 8 | 12,167 | 2,191 (2,169–2,530) | 1,395 (1,359–1,713) | 544 (542–547) | 1,414 (1,387–1,613) | 493 (461–500) |
+
+*Harness alone*: 1, 2, 4 or 8 client processes of 8 threads each, posting straight to the
+receiver, 20,000 requests a run: the most the harness can count with that many workers. Every
+system stayed under 28 % of it, so the limits measured are the systems', not the harness's.
+Nothing was lost or delivered twice in the 100 drains (500,000 events).
+
+Run on 2026-12-13 (UTC) with `python -m harness.throughput --system <system> --out <folder>`
+for each system (by default 1, 2, 4 and 8 workers, a backlog of 5,000, 5 drains each) and
+`python -m harness.throughput --calibrate --backlog 20000 --out <folder>`, one after another
+under `caffeinate`, 43 minutes in all. Same machine as above, now with Python 3.13.5 built for
+arm64 (not under Rosetta). The harness was at `741ad63` with no local changes; the raw data
+was rewritten one point to a line by `f4f3b2a`, with the same values. Versions and settings as
+in the fault runs; hookgate, DBOS and Absurd poll every 0.1 s. A harness check refuses any
+point during which the machine slept: a first attempt ran on a laptop asleep with its lid
+closed, and its numbers looked plausible. Summaries and every arrival are in
+[docs/results/2026-12-13-cycle-3-throughput](docs/results/2026-12-13-cycle-3-throughput).
+
+What the numbers say:
+
+- **hookgate delivered the most at every worker count:** 767 a second with one worker, 2,191
+  with eight. Procrastinate and Absurd came next, with 1,395 and 1,414 a second with eight.
+- **DBOS is bound by how often it reads its queue.** Before every read, a DBOS worker waits its
+  polling interval, and each read takes at most as many workflows as the worker has free slots
+  (`queue_worker_thread` in `dbos/_queue.py`, 3.7.0): 8 every 0.1 s here, so at most 80 a
+  second. It delivered 60 a second per worker, and grew in step with the workers, to 544 with
+  eight. With DBOS's default interval of 1 s, the same code allows at most 8 a second per
+  worker; that was not measured.
+- **Hatchet grew least with more workers:** 230 a second with one, 493 with eight. Its first
+  delivery came 0.7 to 1.0 s after the workers started (median per worker count), against 0.1
+  to 0.5 s for the others. Here one `hatchet-lite` container runs the whole engine; a
+  deployment that runs its parts apart was not measured.
+- **The same point moved by up to 15 % between sessions.** hookgate with one worker gave 665 a
+  second in a run earlier the same day, with the machine awake and only the sleep check missing
+  from the code; here, 767. Compare systems measured in one session, as in this table.
+
+Limits: everything ran on one machine (PostgreSQL in Docker, the workers, the receiver), so
+these numbers compare the systems with each other there, not with production capacity. Where
+each system spends its time was not profiled. A drain leaves ingest out: how fast each ingest
+filled the backlog is in the raw data, not compared. Latency at a fixed rate (p50 and p99) is
+next.
+
+Run it yourself:
+
+```bash
+.venv/bin/python -m harness.throughput --calibrate --backlog 20000
+for system in hookgate procrastinate dbos absurd hatchet; do
+  .venv/bin/python -m harness.throughput --system "$system"
+done
+```
 
 ## Run the tests
 

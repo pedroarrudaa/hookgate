@@ -91,9 +91,25 @@ Notable changes to this project. The format follows
     has arrived, so a worker's start-up time no longer counts as the first events' wait; how
     long it took is kept as `warmup_seconds`;
   - results for all five systems in `docs/results/` and the README.
+- Harness, cycle 3 (third part): throughput by worker count.
+  - `python -m harness.throughput --system <system>` fills the system's queue through ingest
+    with no worker running, then starts 1, 2, 4 and 8 workers and reads deliveries a second
+    between the 10th and 90th percentile of first arrivals; 5 drains per worker count, each on
+    a fresh database, with every arrival in the raw data;
+  - `--calibrate` measures the harness alone: client processes post straight to the receiver,
+    which keeps connections open in this mode;
+  - a point during which the machine slept is refused: the monotonic clock stops while it
+    sleeps, and the numbers still look plausible;
+  - results for all five systems and the harness alone in `docs/results/` and the README;
+  - ADR-0005 (throughput read from a drained backlog).
 
 ### Changed
 
+- Harness: the apps for Procrastinate, DBOS, Absurd and Hatchet reuse one HTTP client per
+  worker, as hookgate's worker does. Each made a new client for every delivery, about 10 ms of
+  CPU each. The fault results published before were measured with the old apps.
+- Development environment: measured on Python 3.13 built for arm64 instead of an x86_64 Python
+  3.12 under Rosetta 2. CI still runs Python 3.12.
 - Roadmap: the fault-injection harness and the comparative benchmark move to cycles 2 and 3,
   ahead of per-key ordering and dead-letter replay.
 
