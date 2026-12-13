@@ -50,6 +50,28 @@ WARMUP_LIMIT_SECONDS = 60.0
 DRAIN_LIMIT_SECONDS = 600.0
 QUIET_SECONDS = 2.0
 QUIET_LIMIT_SECONDS = 60.0
+SLEPT_AFTER_SECONDS = 2.0  # wall clock ahead of the monotonic one by more than this: it slept
+
+
+class MachineSlept(RuntimeError):
+    """The machine slept during a point, so its timings are not a measurement."""
+
+
+class _Awake:
+    """Notices the machine sleeping. The monotonic clock, which every timing here uses, stops
+    while the machine sleeps (``mach_absolute_time`` on macOS, ``CLOCK_MONOTONIC`` on Linux);
+    the wall clock does not. A laptop that sleeps mid-drain still gives plausible numbers."""
+
+    def __init__(self) -> None:
+        self._wall, self._monotonic = time.time(), time.monotonic()
+
+    def check(self) -> None:
+        slept = (time.time() - self._wall) - (time.monotonic() - self._monotonic)
+        if slept > SLEPT_AFTER_SECONDS:
+            raise MachineSlept(
+                f"the machine slept for about {slept:.0f} s during the point;"
+                " measure again with it awake (on a Mac: plugged in, lid open, caffeinate)"
+            )
 
 
 @dataclass(frozen=True)
@@ -113,6 +135,7 @@ def measure(
 
 
 def drain(system: System, *, workers: int, repeat: int, backlog: int, log_dir: Path) -> Point:
+    awake = _Awake()
     receiver = CountingReceiver(keep_alive=True).start()
     supervisor: Supervisor | None = None
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -144,6 +167,7 @@ def drain(system: System, *, workers: int, repeat: int, backlog: int, log_dir: P
         _wait_until_all_arrived(receiver, acknowledged, deadline=started + DRAIN_LIMIT_SECONDS)
         _wait_until_quiet(system, receiver)
         supervisor.close()
+        awake.check()
         return measure(
             system=system.name,
             workers=workers,
@@ -164,6 +188,7 @@ def drain(system: System, *, workers: int, repeat: int, backlog: int, log_dir: P
 
 def calibrate(*, clients: int, repeat: int, requests: int) -> Point:
     """``clients`` processes of 8 threads post ``requests`` in all straight to the receiver."""
+    awake = _Awake()
     receiver = CountingReceiver(keep_alive=True).start()
     try:
         ids = [f"c{clients}-r{repeat}-e{i}" for i in range(requests)]
@@ -179,6 +204,7 @@ def calibrate(*, clients: int, repeat: int, requests: int) -> Point:
             p.join()
         if any(p.exitcode != 0 for p in processes):
             raise RuntimeError("a calibration client failed")
+        awake.check()
         return measure(
             system="calibration",
             workers=clients,

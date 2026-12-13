@@ -3,7 +3,10 @@ and a whole drain against real hookgate processes."""
 
 import http.client
 import json
+import time
 from pathlib import Path
+
+import pytest
 
 from harness import throughput
 from harness.receiver import CountingReceiver, Reception
@@ -78,3 +81,14 @@ def test_drain_delivers_the_whole_backlog(database_url: str, tmp_path: Path) -> 
     assert point.fill_seconds is not None
     assert sorted({n for n, _ in point.arrivals}) == list(range(300))
     assert point.first_arrival_seconds is not None and point.first_arrival_seconds > 0
+
+
+def test_a_point_during_which_the_machine_slept_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    awake = throughput._Awake()
+    awake.check()  # awake: nothing to refuse
+    wall = time.time()
+    monkeypatch.setattr(throughput.time, "time", lambda: wall + 600)  # 10 min of wall clock
+    with pytest.raises(throughput.MachineSlept):
+        awake.check()
