@@ -51,6 +51,7 @@ class ProcrastinateSystem(ProcessSystem):
             "HARNESS_HEARTBEAT_EVERY": str(heartbeat_every),
             "HARNESS_CONNECT_TIMEOUT": str(connect_timeout),
             "HARNESS_READ_TIMEOUT": str(read_timeout),
+            "HARNESS_CONCURRENCY": str(concurrency),
             "SOURCE_SECRET": self.source_secret,
             "PYTHONPATH": os.pathsep.join([str(envs.app_dir(SYSTEM)), str(REPO_ROOT)]),
         }

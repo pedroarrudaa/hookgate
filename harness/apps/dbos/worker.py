@@ -12,6 +12,8 @@ Written the way DBOS's documentation (3.7) describes:
   a crash recovers its own pending workflows. Without DBOS Conductor, nothing else recovers
   them: the docs say to recover only executors known to have stopped.
   https://docs.dbos.dev/production/workflow-recovery#recovery-without-conductor
+* One HTTP client per worker process, shared by its deliveries, so connections to the
+  receiver are reused, as hookgate's worker reuses them.
 * The application version is fixed, because a worker recovers only workflows of its own
   version.
 """
@@ -29,6 +31,8 @@ TIMEOUT = httpx.Timeout(
     float(os.environ.get("HARNESS_READ_TIMEOUT", "2")),
     connect=float(os.environ.get("HARNESS_CONNECT_TIMEOUT", "1")),
 )
+CONCURRENCY = int(os.environ.get("HARNESS_CONCURRENCY", "8"))
+LIMITS = httpx.Limits(max_connections=CONCURRENCY, max_keepalive_connections=CONCURRENCY)
 
 config: DBOSConfig = {
     "name": APP,
@@ -38,15 +42,26 @@ config: DBOSConfig = {
 }
 DBOS(config=config)
 
+_client: httpx.Client | None = None
+_client_lock = threading.Lock()
+
+
+def client() -> httpx.Client:
+    """The worker's one HTTP client, made on first use and shared by its threads."""
+    global _client
+    with _client_lock:
+        if _client is None:
+            _client = httpx.Client(timeout=TIMEOUT, limits=LIMITS, follow_redirects=False)
+        return _client
+
 
 @DBOS.step(retries_allowed=True, max_attempts=12, interval_seconds=1.0, backoff_rate=2.0)
 def post(event: str, body: str) -> None:
-    with httpx.Client(timeout=TIMEOUT, follow_redirects=False) as client:
-        response = client.post(
-            os.environ["RECEIVER_URL"],
-            content=body.encode(),
-            headers={"content-type": "application/json", "webhook-id": event},
-        )
+    response = client().post(
+        os.environ["RECEIVER_URL"],
+        content=body.encode(),
+        headers={"content-type": "application/json", "webhook-id": event},
+    )
     response.raise_for_status()
 
 
@@ -60,7 +75,7 @@ if __name__ == "__main__":
     # A queue's configuration lives in the system database, so it is registered once DBOS is up.
     DBOS.register_queue(
         QUEUE,
-        worker_concurrency=int(os.environ.get("HARNESS_CONCURRENCY", "8")),
+        worker_concurrency=CONCURRENCY,
         polling_interval_sec=float(os.environ.get("HARNESS_POLL_INTERVAL", "0.1")),
     )
     threading.Event().wait()

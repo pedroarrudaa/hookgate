@@ -10,6 +10,8 @@ Written the way Procrastinate's documentation (3.12) recommends:
   without its worker's heartbeat (the default is 30 s), the same recovery budget as hookgate's
   8 s lease in the harness. The heartbeat settings are adjusted with it, as the docs ask.
   https://procrastinate.readthedocs.io/en/stable/howto/production/retry_stalled_jobs.html
+* One HTTP client per worker process, shared by its jobs, so connections to the
+  receiver are reused, as hookgate's worker reuses them.
 * Retries: 11 after the first try (12 attempts, as hookgate), waiting 2^(n+1) s.
   https://procrastinate.readthedocs.io/en/stable/howto/advanced/retry.html
 """
@@ -27,6 +29,9 @@ TIMEOUT = httpx.Timeout(
     float(os.environ.get("HARNESS_READ_TIMEOUT", "2")),
     connect=float(os.environ.get("HARNESS_CONNECT_TIMEOUT", "1")),
 )
+CONCURRENCY = int(os.environ.get("HARNESS_CONCURRENCY", "8"))
+LIMITS = httpx.Limits(max_connections=CONCURRENCY, max_keepalive_connections=CONCURRENCY)
+_client: httpx.AsyncClient | None = None
 
 app = procrastinate.App(
     connector=procrastinate.PsycopgConnector(conninfo=os.environ["DATABASE_URL"]),
@@ -37,14 +42,21 @@ app = procrastinate.App(
 )
 
 
+def client() -> httpx.AsyncClient:
+    """The worker's one HTTP client, made on first use in its event loop."""
+    global _client
+    if _client is None:
+        _client = httpx.AsyncClient(timeout=TIMEOUT, limits=LIMITS, follow_redirects=False)
+    return _client
+
+
 @app.task(name="deliver", retry=procrastinate.RetryStrategy(max_attempts=11, exponential_wait=2))
 async def deliver(event: str, body: str) -> None:
-    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False) as client:
-        response = await client.post(
-            os.environ["RECEIVER_URL"],
-            content=body.encode(),
-            headers={"content-type": "application/json", "webhook-id": event},
-        )
+    response = await client().post(
+        os.environ["RECEIVER_URL"],
+        content=body.encode(),
+        headers={"content-type": "application/json", "webhook-id": event},
+    )
     response.raise_for_status()
 
 

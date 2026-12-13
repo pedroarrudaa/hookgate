@@ -10,6 +10,8 @@ Written the way Hatchet's Python SDK (2.0.3) documents it: https://docs.hatchet.
   Past it, the engine fails the attempt and retries it, so this timeout is how Hatchet takes
   back the work of a worker that went silent. The engine's other way, reassigning the tasks of
   a worker whose heartbeat stopped, waits a fixed 30 s.
+* One HTTP client per worker process, shared by its deliveries, so connections to the
+  receiver are reused, as hookgate's worker reuses them.
 * 12 attempts; the n-th retry waits 2^n s (2, 4, 8, ...), at most 60 s. Hatchet's backoff has
   no separate base, so the first retry waits 2 s, not 1 s.
 """
@@ -17,6 +19,7 @@ Written the way Hatchet's Python SDK (2.0.3) documents it: https://docs.hatchet.
 from __future__ import annotations
 
 import os
+import threading
 from datetime import timedelta
 
 import httpx
@@ -27,8 +30,22 @@ TIMEOUT = httpx.Timeout(
     float(os.environ.get("HARNESS_READ_TIMEOUT", "2")),
     connect=float(os.environ.get("HARNESS_CONNECT_TIMEOUT", "1")),
 )
+SLOTS = int(os.environ.get("HARNESS_SLOTS", "8"))
+LIMITS = httpx.Limits(max_connections=SLOTS, max_keepalive_connections=SLOTS)
 
 hatchet = Hatchet()  # the token and the engine's address come from HATCHET_CLIENT_* variables
+
+_client: httpx.Client | None = None
+_client_lock = threading.Lock()
+
+
+def client() -> httpx.Client:
+    """The worker's one HTTP client, made on first use and shared by its threads."""
+    global _client
+    with _client_lock:
+        if _client is None:
+            _client = httpx.Client(timeout=TIMEOUT, limits=LIMITS, follow_redirects=False)
+        return _client
 
 
 class Delivery(BaseModel):
@@ -48,11 +65,10 @@ class Delivery(BaseModel):
     ),
 )
 def deliver(input: Delivery, ctx: Context) -> dict[str, int]:
-    with httpx.Client(timeout=TIMEOUT, follow_redirects=False) as client:
-        response = client.post(
-            os.environ["RECEIVER_URL"],
-            content=input.body.encode(),
-            headers={"content-type": "application/json", "webhook-id": input.event},
-        )
+    response = client().post(
+        os.environ["RECEIVER_URL"],
+        content=input.body.encode(),
+        headers={"content-type": "application/json", "webhook-id": input.event},
+    )
     response.raise_for_status()
     return {"status": response.status_code}
