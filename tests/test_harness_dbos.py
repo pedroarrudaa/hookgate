@@ -9,7 +9,7 @@ import httpx
 import psycopg
 import pytest
 
-from harness import envs, scenarios, signing
+from harness import envs, scenarios, signing, throughput
 from harness.receiver import CountingReceiver
 from harness.systems.dbos import DBOSSystem
 
@@ -62,3 +62,15 @@ def test_kill_worker_loses_nothing_once_the_worker_is_back(
     # receiver had already counted their requests.
     assert m.duplicates >= 1
     assert result.worker_restarts == 0
+
+
+def test_drain_ends_once_the_backlog_is_delivered(database_url: str, tmp_path: Path) -> None:
+    # The warm-up worker is stopped only once its workflow is recorded done; stopped earlier,
+    # the workflow stays pending under an executor that never returns, and the drain waits
+    # out its limit for the system to go idle.
+    started = time.monotonic()
+    point = throughput.drain(
+        _system(database_url), workers=1, repeat=1, backlog=50, log_dir=tmp_path
+    )
+    assert (point.acknowledged, point.missing, point.duplicates) == (50, 0, 0)
+    assert time.monotonic() - started < throughput.QUIET_LIMIT_SECONDS

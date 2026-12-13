@@ -11,6 +11,11 @@ flight at a known moment, which is when the harness injects its fault.
 
 A warm-up webhook (its id starts with ``warmup-``) is recorded apart and never held: it only
 shows that the system is ready before the measured workload starts.
+
+With ``keep_alive``, the receiver speaks HTTP/1.1 and keeps connections open between requests,
+as most real receivers do, and accepts a longer queue of new connections. The throughput
+measurement uses it; the fault runs keep the receiver they were measured with, which closes
+each connection after its answer.
 """
 
 from __future__ import annotations
@@ -25,6 +30,10 @@ from typing import Any
 WARMUP_PREFIX = "warmup-"
 
 
+class _KeepAliveServer(ThreadingHTTPServer):
+    request_queue_size = 128  # the listen backlog: 64 workers' connections arrive at once
+
+
 def url_for(address: tuple[str, int]) -> str:
     return f"http://{address[0]}:{address[1]}/hook"
 
@@ -36,7 +45,9 @@ class Reception:
 
 
 class CountingReceiver:
-    def __init__(self, *, hold_at: int | None = None, hold_timeout: float = 120.0) -> None:
+    def __init__(
+        self, *, hold_at: int | None = None, hold_timeout: float = 120.0, keep_alive: bool = False
+    ) -> None:
         self.receptions: list[Reception] = []
         self.warmups: list[Reception] = []
         self.cut_off = 0
@@ -68,7 +79,11 @@ class CountingReceiver:
             def log_message(self, format: str, *args: Any) -> None:
                 pass
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if keep_alive:
+            Handler.protocol_version = "HTTP/1.1"
+        self._server = (_KeepAliveServer if keep_alive else ThreadingHTTPServer)(
+            ("127.0.0.1", 0), Handler
+        )
         self._server.daemon_threads = True
         self._thread = threading.Thread(
             target=self._server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
