@@ -69,6 +69,7 @@ def test_calibration_report_names_the_clients_and_hides_the_output_folder(
     data = json.loads((out / "results.json").read_text())
     assert str(out) not in data["environment"]["command"]
     assert len(data["points"]) == 1
+    assert data["points"][0]["workers"] == 1
 
 
 def test_drain_delivers_the_whole_backlog(database_url: str, tmp_path: Path) -> None:

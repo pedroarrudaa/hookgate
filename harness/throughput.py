@@ -335,10 +335,15 @@ def summary(env: dict[str, Any], points: Sequence[Point]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def dump(env: dict[str, Any], points: Sequence[dict[str, Any]]) -> str:
+    """The raw data as JSON, one point to a line: a point holds thousands of arrivals."""
+    lines = ",\n".join(json.dumps(p, separators=(",", ":")) for p in points)
+    return f'{{"environment": {json.dumps(env, indent=1)},\n"points": [\n{lines}\n]}}\n'
+
+
 def write(out: Path, env: dict[str, Any], points: Sequence[Point]) -> str:
     out.mkdir(parents=True, exist_ok=True)
-    data = {"environment": env, "points": [asdict(p) for p in points]}
-    (out / "results.json").write_text(json.dumps(data, indent=1) + "\n")
+    (out / "results.json").write_text(dump(env, [asdict(p) for p in points]))
     text = summary(env, points)
     (out / "summary.md").write_text(text)
     return text
