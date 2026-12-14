@@ -4,11 +4,14 @@
 
 Webhooks get lost, duplicated and reordered. The sender retries when your server is slow, your
 server is down when the sender gives up, and two copies of `invoice.paid` arrive in the wrong
-order. hookgate sits in front of your receivers and makes that their problem no longer.
+order. hookgate sits in front of your receivers: it stores each webhook once, however often
+the sender retries, and retries each delivery until your receiver accepts it or its attempts
+run out. Ordering is on the [roadmap](#roadmap).
 
-It verifies each inbound webhook, stores it exactly once, and delivers it to every subscribed
-destination with signed requests, retries with jittered backoff, and a dead-letter state you
-can replay from. The only infrastructure it needs is PostgreSQL.
+It verifies each inbound webhook and delivers it to every subscribed destination with signed
+requests, backing off with jitter between tries. A delivery that runs out of attempts is kept in a
+dead-letter state; replaying it is on the roadmap too. The only infrastructure it needs is
+PostgreSQL.
 
 > **Status: cycle 3.** Ingest, the delivery worker and the `hookgate` command work end to end
 > against PostgreSQL, and a fault-injection harness measures them under five faults

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "hookgate"
 version = "0.0.1"
-description = "A durable webhook gateway on PostgreSQL: verify, deduplicate, deliver with retries and per-key ordering."
+description = "A durable webhook gateway on PostgreSQL: verify, deduplicate, deliver with retries."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"

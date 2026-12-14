@@ -105,6 +105,8 @@ Notable changes to this project. The format follows
 
 ### Changed
 
+- README introduction and package description: they no longer promise per-key ordering
+  or dead-letter replay, which are cycles 4 and 5.
 - Harness: the apps for Procrastinate, DBOS, Absurd and Hatchet reuse one HTTP client per
   worker, as hookgate's worker does. Each made a new client for every delivery, about 10 ms of
   CPU each. The fault results published before were measured with the old apps.
