@@ -104,7 +104,10 @@ worker refuses a lease shorter than the connect and read timeouts plus 5 seconds
 - A worker that stops for longer than its lease (a long pause, a frozen VM) can send requests
   when it resumes, for deliveries another worker has already made. Its results are refused,
   but the receiver gets the request ([measured](#under-failure)). Deduplicate on `webhook-id`.
-- Source and destination secrets are stored in plain text in the database.
+- Source and destination secrets are stored in plain text in the database (cycle 7).
+- Destination URLs are not checked against private addresses; only the operator registers
+  them, with the `hookgate` command (cycle 5).
+- Finished deliveries and events stay in the database for good (cycle 8).
 - hookgate does not terminate TLS; put it behind a reverse proxy.
 - No per-key ordering (cycle 4) and no dead-letter replay (cycle 5) yet.
 
@@ -413,8 +416,14 @@ Each cycle is one feature with its tests.
       found are reported upstream
 - [ ] **4.** Per-key ordering (FIFO per destination and ordering key), with its throughput
       cost, checked under the same faults
-- [ ] **5.** Dead-letter replay and an admin API
-- [ ] **6.** Demo: one command that runs a sender, hookgate and a flaky receiver
+- [ ] **5.** Dead-letter replay and an admin API. Once destinations can be registered over an
+      API, their URLs are checked against private, loopback and link-local addresses, at
+      registration and again when the name is resolved for each delivery (SSRF)
+- [ ] **6.** Demo: one command that runs a sender, hookgate and a flaky receiver, a container
+      image, and a first tagged release
+- [ ] **7.** Secrets encrypted at rest, with a key from the environment that can be rotated
+- [ ] **8.** Retention: finished deliveries and events removed after a configurable time, with
+      the cost of removing them measured under load
 
 ## Use it in your company
 

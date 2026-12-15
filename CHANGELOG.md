@@ -105,6 +105,9 @@ Notable changes to this project. The format follows
 
 ### Changed
 
+- Roadmap: SSRF checks join cycle 5 (admin API), a container image and a first release
+  join cycle 6 (demo), and two cycles are added: secrets encrypted at rest (7) and retention
+  (8). The limits list names them.
 - README introduction and package description: they no longer promise per-key ordering
   or dead-letter replay, which are cycles 4 and 5.
 - Harness: the apps for Procrastinate, DBOS, Absurd and Hatchet reuse one HTTP client per
