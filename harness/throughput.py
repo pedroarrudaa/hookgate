@@ -57,7 +57,7 @@ class MachineSlept(RuntimeError):
     """The machine slept during a point, so its timings are not a measurement."""
 
 
-class _Awake:
+class Awake:
     """Notices the machine sleeping. The monotonic clock, which every timing here uses, stops
     while the machine sleeps (``mach_absolute_time`` on macOS, ``CLOCK_MONOTONIC`` on Linux);
     the wall clock does not. A laptop that sleeps mid-drain still gives plausible numbers."""
@@ -135,7 +135,7 @@ def measure(
 
 
 def drain(system: System, *, workers: int, repeat: int, backlog: int, log_dir: Path) -> Point:
-    awake = _Awake()
+    awake = Awake()
     receiver = CountingReceiver(keep_alive=True).start()
     supervisor: Supervisor | None = None
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -148,7 +148,7 @@ def drain(system: System, *, workers: int, repeat: int, backlog: int, log_dir: P
             raise RuntimeError(f"the warm-up webhook did not arrive in {WARMUP_LIMIT_SECONDS}s")
         # Stopped as soon as the request arrives, the worker may not have recorded it done yet,
         # and its work would wait for a worker of the same name that never comes back.
-        if not _wait_for_idle(system, limit=WARMUP_LIMIT_SECONDS):
+        if not wait_for_idle(system, limit=WARMUP_LIMIT_SECONDS):
             raise RuntimeError("the warm-up webhook was never recorded as done")
         system.stop_worker(first)
 
@@ -164,8 +164,8 @@ def drain(system: System, *, workers: int, repeat: int, backlog: int, log_dir: P
         started = time.monotonic()
         for i in range(workers):
             supervisor.start(f"worker-{i + 1}")
-        _wait_until_all_arrived(receiver, acknowledged, deadline=started + DRAIN_LIMIT_SECONDS)
-        _wait_until_quiet(system, receiver)
+        wait_until_all_arrived(receiver, acknowledged, deadline=started + DRAIN_LIMIT_SECONDS)
+        wait_until_quiet(system, receiver)
         supervisor.close()
         awake.check()
         return measure(
@@ -188,7 +188,7 @@ def drain(system: System, *, workers: int, repeat: int, backlog: int, log_dir: P
 
 def calibrate(*, clients: int, repeat: int, requests: int) -> Point:
     """``clients`` processes of 8 threads post ``requests`` in all straight to the receiver."""
-    awake = _Awake()
+    awake = Awake()
     receiver = CountingReceiver(keep_alive=True).start()
     try:
         ids = [f"c{clients}-r{repeat}-e{i}" for i in range(requests)]
@@ -249,7 +249,7 @@ def _fill(system: System, ids: Sequence[str]) -> list[Ack]:
     return acks
 
 
-def _wait_until_all_arrived(
+def wait_until_all_arrived(
     receiver: CountingReceiver, acknowledged: set[str], *, deadline: float
 ) -> None:
     while time.monotonic() < deadline:
@@ -258,7 +258,7 @@ def _wait_until_all_arrived(
         time.sleep(0.05)
 
 
-def _wait_until_quiet(system: System, receiver: CountingReceiver) -> None:
+def wait_until_quiet(system: System, receiver: CountingReceiver) -> None:
     """Wait for late duplicates: until the system is idle and the receiver quiet a moment."""
     deadline = time.monotonic() + QUIET_LIMIT_SECONDS
     while time.monotonic() < deadline:
@@ -269,7 +269,7 @@ def _wait_until_quiet(system: System, receiver: CountingReceiver) -> None:
         time.sleep(0.2)
 
 
-def _wait_for_idle(system: System, *, limit: float) -> bool:
+def wait_for_idle(system: System, *, limit: float) -> bool:
     deadline = time.monotonic() + limit
     while time.monotonic() < deadline:
         if system.idle():

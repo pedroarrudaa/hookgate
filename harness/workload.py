@@ -50,6 +50,33 @@ def _retryable(status: int | None) -> bool:
     return status is None or status == 429 or status >= 500
 
 
+def send_one(
+    client: httpx.Client,
+    url: str,
+    secret: str,
+    event: str,
+    *,
+    retry_for: float = RETRY_FOR_SECONDS,
+) -> Ack:
+    """Send one webhook and, while ingest does not accept it, send it again."""
+    body = json.dumps({"id": event}).encode()
+    give_up = time.monotonic() + retry_for
+    delay = FIRST_RETRY_DELAY
+    attempts = 0
+    while True:
+        attempts += 1
+        headers = signing.headers(secret, event, int(time.time()), body)
+        headers["content-type"] = "application/json"
+        try:
+            status: int | None = client.post(url, content=body, headers=headers).status_code
+        except httpx.HTTPError:
+            status = None
+        if not _retryable(status) or time.monotonic() + delay > give_up:
+            return Ack(event, status, time.monotonic(), attempts)
+        time.sleep(delay)
+        delay = min(delay * 2, MAX_RETRY_DELAY)
+
+
 def send_events(
     url: str,
     secret: str,
@@ -65,21 +92,5 @@ def send_events(
         for i, event in enumerate(ids):
             if rate:
                 time.sleep(max(0.0, start + i / rate - time.monotonic()))
-            body = json.dumps({"id": event}).encode()
-            give_up = time.monotonic() + retry_for
-            delay = FIRST_RETRY_DELAY
-            attempts = 0
-            while True:
-                attempts += 1
-                headers = signing.headers(secret, event, int(time.time()), body)
-                headers["content-type"] = "application/json"
-                try:
-                    status: int | None = client.post(url, content=body, headers=headers).status_code
-                except httpx.HTTPError:
-                    status = None
-                if not _retryable(status) or time.monotonic() + delay > give_up:
-                    break
-                time.sleep(delay)
-                delay = min(delay * 2, MAX_RETRY_DELAY)
-            acks.append(Ack(event, status, time.monotonic(), attempts))
+            acks.append(send_one(client, url, secret, event, retry_for=retry_for))
     return acks

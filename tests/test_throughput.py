@@ -87,7 +87,7 @@ def test_drain_delivers_the_whole_backlog(database_url: str, tmp_path: Path) -> 
 def test_a_point_during_which_the_machine_slept_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    awake = throughput._Awake()
+    awake = throughput.Awake()
     awake.check()  # awake: nothing to refuse
     wall = time.time()
     monkeypatch.setattr(throughput.time, "time", lambda: wall + 600)  # 10 min of wall clock
