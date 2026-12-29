@@ -102,6 +102,13 @@ Notable changes to this project. The format follows
     sleeps, and the numbers still look plausible;
   - results for all five systems and the harness alone in `docs/results/` and the README;
   - ADR-0005 (throughput read from a drained backlog).
+- Harness, cycle 3 (fourth part): latency at a fixed rate.
+  - `python -m harness.latency --system <system>` sends 50 and 200 webhooks a second for 30 s, at
+    moments drawn beforehand from a seed, and reads p50 and p99 from the moment each was due to
+    its first arrival; 3 runs per point, with 1 and 4 workers;
+  - `--calibrate` measures the harness alone, and a run that fell behind is marked;
+  - results for all five systems and the harness alone in `docs/results/` and the README;
+  - ADR-0006 (latency counted from when a webhook was due).
 
 ### Changed
 

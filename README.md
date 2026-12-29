@@ -17,8 +17,8 @@ PostgreSQL.
 > against PostgreSQL, and a fault-injection harness measures them under five faults
 > ([results](#under-failure)), next to Procrastinate, DBOS, Absurd and Hatchet
 > ([results](#next-to-four-other-systems)), and their throughput by worker count
-> ([results](#throughput-by-worker-count)). Latency at a fixed rate is next; see the
-> [roadmap](#roadmap).
+> ([results](#throughput-by-worker-count)) and latency at a fixed rate
+> ([results](#latency-at-a-fixed-rate)). What comes next is in the [roadmap](#roadmap).
 
 ## How it works
 
@@ -368,8 +368,7 @@ What the numbers say:
 Limits: everything ran on one machine (PostgreSQL in Docker, the workers, the receiver), so
 these numbers compare the systems with each other there, not with production capacity. Where
 each system spends its time was not profiled. A drain leaves ingest out: how fast each ingest
-filled the backlog is in the raw data, not compared. Latency at a fixed rate (p50 and p99) is
-next.
+filled the backlog is in the raw data, not compared.
 
 Run it yourself:
 
@@ -377,6 +376,70 @@ Run it yourself:
 .venv/bin/python -m harness.throughput --calibrate --backlog 20000
 for system in hookgate procrastinate dbos absurd hatchet; do
   .venv/bin/python -m harness.throughput --system "$system"
+done
+```
+
+### Latency at a fixed rate
+
+How long one webhook takes to arrive when little is waiting, which is how a gateway spends most
+of its life ([ADR-0006](docs/adr/0006-latency-at-a-fixed-rate.md)). A sender posts 50 or 200
+webhooks a second for 30 s, at random moments drawn before the run and the same for every
+system, whether or not the earlier ones were answered. Latency runs from the moment a webhook
+was due to be sent to its first arrival at the receiver, so it includes ingest.
+
+p50 / p99 in ms, medians of the runs (6 runs for hookgate, 3 for the others):
+
+| Workers | A second | hookgate | Procrastinate | DBOS | Absurd | Hatchet |
+|---|---|---|---|---|---|---|
+| 1 | 50 | 51 / 113 | 8.6 / 25 | 86 / 218 | 54 / 123 | 10 / 62 |
+| 1 | 200 | 50 / 108 | 5.2 / 18 | fell behind | 54 / 115 | fell behind |
+| 4 | 50 | 40 / 101 | 8.4 / 24 | 67 / 129 | 33 / 105 | 11 / 35 |
+| 4 | 200 | 33 / 96 | 5.5 / 40 | 63 / 122 | 30 / 102 | 25 / 1,094 |
+
+*Fell behind*: when the sending ended, more than one second of webhooks was still waiting, in
+every run (about 3,950 for DBOS and 1,370 to 1,480 for Hatchet). Their latency grows for as long
+as the run lasts, so it is not a number to compare. The harness alone, with the sender posting
+straight to the receiver, has a p50 of 1 ms and a p99 of 5 ms (medians of 6 runs at each rate; one
+of the 12 had a p99 of 166 ms). Nothing was lost or delivered
+twice in the 72 runs (270,000 webhooks).
+
+What the numbers say:
+
+- **hookgate is not the fastest here; Procrastinate is,** by 5 to 10 times at the median. A
+  Procrastinate worker is told about new work through PostgreSQL's LISTEN/NOTIFY. A hookgate
+  worker looks for it every 0.1 s, so a webhook that finds the queue empty waits 50 ms on
+  average for the next look. hookgate delivered the most in the
+  [drains](#throughput-by-worker-count), where work is always waiting.
+- **hookgate, DBOS and Absurd were measured with a shorter polling interval than their default:**
+  0.1 s, against 1 s, 1 s and 0.25 s. With the defaults a quiet webhook would wait longer; that
+  was not measured.
+- **DBOS with one worker cannot keep up with 200 a second**, as the drains showed: at this polling
+  interval it takes at most 80 a second.
+- **Hatchet is quick at 50 a second** (10 to 11 ms) and falls behind at 200 with one worker,
+  though it drained 230 a second with one when nothing else was arriving. With four workers its
+  p99 moved between 105 and 1,098 ms from run to run. Why was not looked into.
+
+Run on 2026-12-29 (UTC) with `python -m harness.latency --system <system> --out <folder>` for
+each system and `python -m harness.latency --calibrate --out <folder>`, one after another under
+`caffeinate`, on the machine above (Python 3.13.5, arm64), with the harness and hookgate at
+`63801a0` and no local changes. Settings as in the drains. It took two sessions, because the
+laptop slept in the middle of the first one: hookgate, Procrastinate and DBOS in the first, on
+mains power; Absurd, Hatchet and hookgate again in the second, on battery. hookgate's medians in
+the two sessions are within 5 ms of each other, and the table reads them together. The harness
+refuses a run during which the laptop slept. Two things were thrown away: a whole session the day
+before, for the same reason, and a first Hatchet measurement, started while the laptop was still
+busy waking up; it had the same shape. Lowest and highest of every point, and every arrival, are in
+[docs/results/2026-12-29-cycle-3-latency](docs/results/2026-12-29-cycle-3-latency).
+
+Limits: one machine and no network between the parts, 30 s a run, and an empty database at the
+start of each.
+
+Run it yourself:
+
+```bash
+.venv/bin/python -m harness.latency --calibrate
+for system in hookgate procrastinate dbos absurd hatchet; do
+  .venv/bin/python -m harness.latency --system "$system"
 done
 ```
 
@@ -413,7 +476,8 @@ Each cycle is one feature with its tests.
 - [ ] **3.** The same harness against other PostgreSQL-backed queues and durable-execution
       engines (DBOS, Absurd, Procrastinate, Hatchet in PostgreSQL-only mode), plus throughput
       and p99 latency versus worker count, with versions, hardware, seeds and raw data. Bugs
-      found are reported upstream
+      found are reported upstream. Done: the faults, throughput and latency. To do: the
+      upstream reports
 - [ ] **4.** Per-key ordering (FIFO per destination and ordering key), with its throughput
       cost, checked under the same faults
 - [ ] **5.** Dead-letter replay and an admin API. Once destinations can be registered over an
